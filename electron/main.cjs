@@ -1,0 +1,387 @@
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+const {
+  app,
+  BrowserWindow,
+  Tray,
+  Menu,
+  ipcMain,
+  nativeImage,
+  protocol,
+} = require('electron');
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'app',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+    },
+  },
+]);
+
+// 120 FPS плавность GPU при открытом окне + минимальная RAM в трее за счёт выгрузки окна
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=64');
+app.commandLine.appendSwitch('disk-cache-size', '5242880');
+app.commandLine.appendSwitch('disable-features', 'Spellcheck,Translate,BackForwardCache,MediaRouter,CalculateNativeWinOcclusion');
+app.commandLine.appendSwitch('disable-background-timer-throttling', 'false');
+
+function resolvePythonExecutable() {
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const candidates = [
+    path.join(localAppData, 'Python', 'pythoncore-3.14-64', 'python.exe'),
+    path.join(localAppData, 'Programs', 'Python', 'Python314', 'python.exe'),
+    path.join(localAppData, 'Programs', 'Python', 'Python313', 'python.exe'),
+    path.join(localAppData, 'Programs', 'Python', 'Python312', 'python.exe'),
+  ];
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return 'python';
+}
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+  '.woff2': 'font/woff2',
+};
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+}
+
+let mainWindow = null;
+let tray = null;
+let daemonProc = null;
+let isQuitting = false;
+let latestMetrics = null;
+let latestStartup = null;
+let latestTweaks = null;
+
+const ROOT_DIR = path.resolve(__dirname, '..');
+const APP_DIR = app.isPackaged ? app.getAppPath() : ROOT_DIR;
+const DIST_DIR = path.join(APP_DIR, 'dist');
+const ASSETS_DIR = app.isPackaged
+  ? path.join(process.resourcesPath, 'assets')
+  : path.join(ROOT_DIR, 'public', 'assets');
+
+const HAS_PORTABLE_CONFIG = !app.isPackaged && fs.existsSync(path.join(ROOT_DIR, 'systemhub-config.json'));
+const DATA_DIR = HAS_PORTABLE_CONFIG ? ROOT_DIR : app.getPath('userData');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+const DAEMON_SCRIPT = path.join(ROOT_DIR, 'backend', 'daemon.py');
+const PACKAGED_DAEMON_EXE = path.join(process.resourcesPath || ROOT_DIR, 'backend', 'systemhub-daemon.exe');
+const APP_SETTINGS_PATH = path.join(DATA_DIR, 'systemhub-app.json');
+const APP_ICO_PATH = path.join(ASSETS_DIR, 'app_icon.ico');
+const APP_PNG_PATH = path.join(ASSETS_DIR, 'app_icon.png');
+
+app.setAppUserModelId('com.fozzi.systemhub');
+
+function loadAppSettings() {
+  const defaults = { autoLaunch: false, startMinimized: false };
+  try {
+    if (fs.existsSync(APP_SETTINGS_PATH)) {
+      return { ...defaults, ...JSON.parse(fs.readFileSync(APP_SETTINGS_PATH, 'utf-8')) };
+    }
+  } catch {}
+  return defaults;
+}
+
+let appSettings = loadAppSettings();
+
+function saveAppSettings(patch) {
+  appSettings = { ...appSettings, ...patch };
+  try {
+    fs.writeFileSync(APP_SETTINGS_PATH, JSON.stringify(appSettings, null, 2), 'utf-8');
+  } catch {}
+
+  try {
+    const args = app.isPackaged ? [] : [ROOT_DIR];
+    if (appSettings.startMinimized) args.push('--minimized');
+    app.setLoginItemSettings({
+      openAtLogin: Boolean(appSettings.autoLaunch),
+      path: process.execPath,
+      args,
+    });
+  } catch {}
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('app:settings', appSettings);
+  }
+}
+
+function showWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow(false);
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function hideWindowToTray() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const win = mainWindow;
+  mainWindow = null;
+  win.destroy();
+}
+
+function sendDaemonCommand(cmd) {
+  if (!daemonProc || !daemonProc.stdin || daemonProc.killed) return;
+  try {
+    daemonProc.stdin.write(JSON.stringify(cmd) + '\n');
+  } catch {}
+}
+
+function updateTrayFromMetrics(msg) {
+  if (!tray || !msg?.metrics) return;
+  const m = msg.metrics;
+  try {
+    tray.setToolTip(`SystemHub\nCPU: ${m.cpuPercent}% · RAM: ${m.ramUsedGb}/${m.ramTotalGb} ГБ (${m.ramPercent}%)`);
+  } catch {}
+}
+
+function startPythonDaemon() {
+  const usePackagedExe = app.isPackaged && fs.existsSync(PACKAGED_DAEMON_EXE);
+  const bin = usePackagedExe ? PACKAGED_DAEMON_EXE : resolvePythonExecutable();
+  const spawnArgs = usePackagedExe ? [] : [DAEMON_SCRIPT];
+  const cwd = usePackagedExe ? path.dirname(PACKAGED_DAEMON_EXE) : ROOT_DIR;
+
+  daemonProc = spawn(bin, spawnArgs, {
+    cwd,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUTF8: '1',
+      SYSTEMHUB_DATA_DIR: DATA_DIR,
+    },
+  });
+
+  daemonProc.stderr.setEncoding('utf-8');
+  daemonProc.stderr.on('data', (err) => {
+    console.error('[SystemHub daemon]', err.trim());
+  });
+
+  let stdoutBuf = '';
+  daemonProc.stdout.setEncoding('utf-8');
+  daemonProc.stdout.on('data', (chunk) => {
+    stdoutBuf += chunk;
+    const lines = stdoutBuf.split('\n');
+    stdoutBuf = lines.pop() || '';
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (msg.type === 'metrics') {
+          latestMetrics = msg;
+          if (msg.startup) latestStartup = msg.startup;
+          if (msg.tweaks) latestTweaks = msg.tweaks;
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('daemon:metrics', msg);
+            if (msg.startup) mainWindow.webContents.send('daemon:startup', msg.startup);
+            if (msg.tweaks) mainWindow.webContents.send('daemon:tweaks', msg.tweaks);
+          }
+          updateTrayFromMetrics(msg);
+        } else if (msg.type === 'startup_list') {
+          latestStartup = msg.items || [];
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('daemon:startup', latestStartup);
+          }
+        } else if (msg.type === 'tweaks_list') {
+          latestTweaks = msg.items || [];
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('daemon:tweaks', latestTweaks);
+          }
+        } else if (msg.type === 'apps_list') {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('daemon:apps', msg.items || []);
+          }
+        } else if (msg.type === 'action_result') {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('daemon:action-result', msg);
+          }
+        } else if (msg.type === 'toast') {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('daemon:toast', msg);
+          }
+        }
+      } catch {}
+    }
+  });
+
+  daemonProc.on('exit', () => {
+    if (!isQuitting) setTimeout(startPythonDaemon, 2000);
+  });
+}
+
+function createTray() {
+  try {
+    const icon = nativeImage.createFromPath(fs.existsSync(APP_ICO_PATH) ? APP_ICO_PATH : APP_PNG_PATH);
+    tray = new Tray(icon);
+    tray.setToolTip('SystemHub');
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: 'Открыть SystemHub', click: () => showWindow() },
+        { type: 'separator' },
+        { label: 'Очистить ОЗУ', click: () => sendDaemonCommand({ action: 'clean_ram' }) },
+        { label: 'Очистить Temp', click: () => sendDaemonCommand({ action: 'clean_temp' }) },
+        { type: 'separator' },
+        {
+          label: 'Выход',
+          click: () => {
+            isQuitting = true;
+            app.quit();
+          },
+        },
+      ])
+    );
+    tray.on('click', () => {
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindow.isFocused()) {
+        hideWindowToTray();
+      } else {
+        showWindow();
+      }
+    });
+  } catch {}
+}
+
+function registerAppProtocol() {
+  protocol.handle('app', (request) => {
+    const url = new URL(request.url);
+    let relPath = decodeURIComponent(url.pathname).replace(/^\/+/, '');
+    if (!relPath) relPath = 'index.html';
+
+    if (relPath.endsWith('input-switch-polyfill.css')) {
+      return new Response('/* bundled */', {
+        status: 200,
+        headers: { 'content-type': 'text/css; charset=utf-8' },
+      });
+    }
+
+    const fullPath = path.normalize(path.join(DIST_DIR, relPath));
+    if (!fullPath.startsWith(DIST_DIR) || !fs.existsSync(fullPath)) {
+      return new Response('Not Found', { status: 404 });
+    }
+    const ext = path.extname(fullPath).toLowerCase();
+    return new Response(fs.readFileSync(fullPath), {
+      status: 200,
+      headers: { 'content-type': MIME_TYPES[ext] || 'application/octet-stream' },
+    });
+  });
+}
+
+function createWindow(startHiddenOverride = null) {
+  const startHidden = startHiddenOverride !== null ? startHiddenOverride : process.argv.includes('--minimized');
+  if (startHidden) return;
+
+  mainWindow = new BrowserWindow({
+    width: 1140,
+    height: 730,
+    minWidth: 960,
+    minHeight: 620,
+    title: 'SystemHub',
+    frame: false,
+    transparent: false,
+    backgroundColor: '#e9edf5',
+    center: true,
+    resizable: true,
+    show: true,
+    icon: fs.existsSync(APP_ICO_PATH) ? APP_ICO_PATH : APP_PNG_PATH,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  const devUrl = process.env.VITE_DEV_URL;
+  if (devUrl) mainWindow.loadURL(devUrl);
+  else mainWindow.loadURL('app://systemhub/index.html');
+
+  mainWindow.webContents.once('did-finish-load', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (latestMetrics) mainWindow.webContents.send('daemon:metrics', latestMetrics);
+    if (latestStartup) mainWindow.webContents.send('daemon:startup', latestStartup);
+    if (latestTweaks) mainWindow.webContents.send('daemon:tweaks', latestTweaks);
+    mainWindow.webContents.send('app:settings', appSettings);
+    mainWindow.focus();
+  });
+
+  mainWindow.on('close', (e) => {
+    if (!isQuitting) {
+      e.preventDefault();
+      hideWindowToTray();
+    }
+  });
+}
+
+ipcMain.on('daemon:command', (_, cmd) => {
+  if (cmd?.action === 'get_all' && mainWindow && !mainWindow.isDestroyed()) {
+    if (latestMetrics) mainWindow.webContents.send('daemon:metrics', latestMetrics);
+    if (latestStartup) mainWindow.webContents.send('daemon:startup', latestStartup);
+    if (latestTweaks) mainWindow.webContents.send('daemon:tweaks', latestTweaks);
+  }
+  sendDaemonCommand(cmd);
+});
+
+ipcMain.on('app:get-settings', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('app:settings', appSettings);
+  }
+});
+
+ipcMain.on('app:set-settings', (_, patch) => {
+  if (patch && typeof patch === 'object') saveAppSettings(patch);
+});
+
+ipcMain.on('app:relaunch-admin', () => {
+  const exe = process.execPath.replace(/'/g, "''");
+  const argPart = app.isPackaged ? '' : `-ArgumentList '${ROOT_DIR.replace(/'/g, "''")}'`;
+  const psCmd = `Start-Sleep -Milliseconds 300; Start-Process -FilePath '${exe}' ${argPart} -Verb RunAs`;
+  spawn('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  }).unref();
+  isQuitting = true;
+  app.quit();
+});
+
+ipcMain.on('window:minimize', () => mainWindow?.minimize());
+ipcMain.on('window:hide', () => hideWindowToTray());
+
+app.on('second-instance', () => showWindow());
+
+app.whenReady().then(() => {
+  registerAppProtocol();
+  startPythonDaemon();
+  createTray();
+  createWindow();
+});
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  if (tray) {
+    try { tray.destroy(); } catch {}
+  }
+  sendDaemonCommand({ action: 'quit' });
+  if (daemonProc && !daemonProc.killed) {
+    try { daemonProc.kill(); } catch {}
+  }
+});
+
+app.on('window-all-closed', () => {});
