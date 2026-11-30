@@ -91,6 +91,53 @@ TWEAKS_CATALOG = [
             {"type": "power", "guid_high": "e9a42b02-d5df-448d-aa00-03f14749eb61", "guid_balanced": "381b4222-f694-41f0-9685-ff5bb260df2e"},
         ],
     },
+    {
+        "id": "disable_audio_ducking",
+        "category": "gaming",
+        "title": "Не снижать громкость игр при микрофоне (-80% фикс)",
+        "risk": "safe",
+        "requiresAdmin": False,
+        "tip": "Выставляет в настройках «Связь» Windows режим «Действие не требуется», чтобы при включении микрофона в CS и других играх звук не падал на 80%.",
+        "steps": [
+            {"type": "reg", "hive": "HKCU", "path": r"Software\Microsoft\Multimedia\Audio", "name": "UserDuckingPreference", "valType": "dword", "on": 3, "off": 1},
+        ],
+    },
+    {
+        "id": "mmcss_games",
+        "category": "gaming",
+        "title": "Макс. приоритет CPU и GPU для игр (MMCSS)",
+        "risk": "moderate",
+        "requiresAdmin": True,
+        "tip": "Повышает приоритет видеокарты и планировщика потоков в задачах Games (GPU Priority=8, Priority=6, SystemResponsiveness=0).",
+        "steps": [
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "name": "SystemResponsiveness", "valType": "dword", "on": 0, "off": 20},
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "name": "GPU Priority", "valType": "dword", "on": 8, "off": 2},
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "name": "Priority", "valType": "dword", "on": 6, "off": 2},
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "name": "Scheduling Category", "valType": "sz", "on": "High", "off": "Medium"},
+        ],
+    },
+    {
+        "id": "disable_net_throttling",
+        "category": "gaming",
+        "title": "Отключить сетевой троттлинг Windows",
+        "risk": "safe",
+        "requiresAdmin": True,
+        "tip": "Убирает системное ограничение скорости обработки сетевых пакетов (NetworkThrottlingIndex = FFFFFFFF) для более стабильного пинга в онлайн-шутерах.",
+        "steps": [
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "name": "NetworkThrottlingIndex", "valType": "dword", "on": 0xFFFFFFFF, "off": 10},
+        ],
+    },
+    {
+        "id": "disable_power_throttling",
+        "category": "gaming",
+        "title": "Отключить троттлинг питания ядер (Power Throttling)",
+        "risk": "moderate",
+        "requiresAdmin": True,
+        "tip": "Запрещает Windows переводить потоки активных программ в энергосберегающий режим (актуально для стабильного 1% Low FPS).",
+        "steps": [
+            {"type": "reg", "hive": "HKLM", "path": r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "name": "PowerThrottlingOff", "valType": "dword", "on": 1, "off": 0},
+        ],
+    },
     # === ПРИВАТНОСТЬ И ТЕЛЕМЕТРИЯ (из winutil) ===
     {
         "id": "disable_telemetry",

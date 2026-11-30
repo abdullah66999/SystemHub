@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('systemHub', {
   applyTweak: (id, enabled) => ipcRenderer.send('daemon:command', { action: 'apply_tweak', id, enabled }),
   revertAllTweaks: () => ipcRenderer.send('daemon:command', { action: 'revert_all_tweaks' }),
   createRestorePoint: () => ipcRenderer.send('daemon:command', { action: 'create_restore_point' }),
+  pingServers: () => ipcRenderer.send('daemon:command', { action: 'ping_servers' }),
+  cleanGameCaches: () => ipcRenderer.send('daemon:command', { action: 'clean_game_caches' }),
 
   refreshApps: () => ipcRenderer.send('daemon:command', { action: 'refresh_apps' }),
   removeApps: (packageIds) => ipcRenderer.send('daemon:command', { action: 'remove_apps', packageIds }),
@@ -47,6 +49,11 @@ contextBridge.exposeInMainWorld('systemHub', {
     const h = (_, items) => cb(items);
     ipcRenderer.on('daemon:apps', h);
     return () => ipcRenderer.removeListener('daemon:apps', h);
+  },
+  onPingResult: (cb) => {
+    const h = (_, items) => cb(items);
+    ipcRenderer.on('daemon:ping', h);
+    return () => ipcRenderer.removeListener('daemon:ping', h);
   },
   onActionResult: (cb) => {
     const h = (_, data) => cb(data);

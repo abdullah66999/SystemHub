@@ -25,11 +25,15 @@ from sys_monitor import SystemMonitor
 from startup_manager import list_startup_items, toggle_startup_item, delete_startup_item
 from tweaks_engine import TweaksEngine
 from appx_manager import list_bloat_apps, remove_appx_packages
+from gaming_engine import GamingEngine
 
 DEFAULT_CONFIG = {
     "pollIntervalSec": 2,
     "autoCleanRam": False,
     "autoCleanThresholdPct": 80,
+    "gameAutoBoost": False,
+    "gameAutoCleanRam": True,
+    "manualTimer05ms": False,
 }
 
 
@@ -43,6 +47,7 @@ class SystemHubDaemon:
         self.config = self._load_config()
         self.monitor = SystemMonitor()
         self.tweaks = TweaksEngine(DATA_DIR)
+        self.gaming = GamingEngine()
 
     def _load_config(self) -> dict:
         cfg = dict(DEFAULT_CONFIG)
@@ -73,9 +78,16 @@ class SystemHubDaemon:
 
     def _emit_metrics(self, include_lists: bool = False):
         metrics = self.monitor.get_metrics()
+        gaming_state = self.gaming.check_and_apply_auto_boost(
+            bool(self.config.get("gameAutoBoost")),
+            bool(self.config.get("gameAutoCleanRam", True)),
+            bool(self.config.get("manualTimer05ms")),
+            self.monitor.clean_ram,
+        )
         payload = {
             "type": "metrics",
             "metrics": metrics,
+            "gaming": gaming_state,
             "processes": self.monitor.get_processes(limit=75),
             "config": self.config,
         }
@@ -90,6 +102,16 @@ class SystemHubDaemon:
         while not self._stop.is_set():
             try:
                 metrics = self.monitor.get_metrics()
+                gaming_state = self.gaming.check_and_apply_auto_boost(
+                    bool(self.config.get("gameAutoBoost")),
+                    bool(self.config.get("gameAutoCleanRam", True)),
+                    bool(self.config.get("manualTimer05ms")),
+                    self.monitor.clean_ram,
+                )
+                if gaming_state.get("justStarted"):
+                    extra = f" · ОЗУ +{gaming_state['freedMb']} МБ" if gaming_state.get("freedMb") else ""
+                    self._send({"type": "toast", "body": f"Игровой буст активен ({gaming_state['activeGame']}){extra}"})
+
                 if (
                     self.config.get("autoCleanRam")
                     and metrics["ramPercent"] >= float(self.config.get("autoCleanThresholdPct", 80))
@@ -103,6 +125,7 @@ class SystemHubDaemon:
                 payload = {
                     "type": "metrics",
                     "metrics": metrics,
+                    "gaming": gaming_state,
                     "processes": self.monitor.get_processes(limit=75),
                     "config": self.config,
                 }
@@ -211,7 +234,21 @@ class SystemHubDaemon:
                 self._save_config()
                 self._poll_trigger.set()
 
+        elif action == "ping_servers":
+            def _bg():
+                res = self.gaming.ping_servers()
+                self._send({"type": "ping_result", "items": res})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "clean_game_caches":
+            def _bg():
+                res = self.gaming.clean_game_caches()
+                dns_txt = "DNS сброшен" if res.get("dnsFlushed") else "Кэш"
+                self._send({"type": "toast", "body": f"{dns_txt}, кэш шейдеров очищен: {res.get('freedMb', 0)} МБ"})
+            threading.Thread(target=_bg, daemon=True).start()
+
         elif action == "quit":
+            self.gaming.set_timer_05ms(False)
             self._stop.set()
             self._poll_trigger.set()
 

@@ -210,6 +210,10 @@ function startPythonDaemon() {
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('daemon:apps', msg.items || []);
           }
+        } else if (msg.type === 'ping_result') {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('daemon:ping', msg.items || []);
+          }
         } else if (msg.type === 'action_result') {
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('daemon:action-result', msg);

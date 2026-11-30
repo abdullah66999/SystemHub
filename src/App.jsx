@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { flushSync } from 'react-dom';
 import {
   Activity,
+  Gamepad2,
   ListTree,
   Power,
   Sliders,
@@ -13,6 +14,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { OverviewPanel } from './components/OverviewPanel.jsx';
+import { GamingPanel } from './components/GamingPanel.jsx';
 import { ProcessesPanel } from './components/ProcessesPanel.jsx';
 import { StartupPanel } from './components/StartupPanel.jsx';
 import { TweaksPanel } from './components/TweaksPanel.jsx';
@@ -21,6 +23,7 @@ import { SettingsModal } from './components/SettingsModal.jsx';
 
 const NAV_ITEMS = [
   { id: 'overview', label: 'Мониторинг и ОЗУ', icon: Activity },
+  { id: 'gaming', label: 'Игры и FPS', icon: Gamepad2 },
   { id: 'processes', label: 'Процессы', icon: ListTree },
   { id: 'startup', label: 'Автозагрузка', icon: Power },
   { id: 'tweaks', label: 'Твики Windows', icon: Sliders },
@@ -30,12 +33,22 @@ const NAV_ITEMS = [
 export default function App() {
   const [tab, setTab] = useState('overview');
   const [metrics, setMetrics] = useState(null);
+  const [gaming, setGaming] = useState(null);
+  const [pingResults, setPingResults] = useState([]);
+  const [pinging, setPinging] = useState(false);
   const [processes, setProcesses] = useState([]);
   const [startup, setStartup] = useState([]);
   const [tweaks, setTweaks] = useState([]);
   const [apps, setApps] = useState([]);
   const [appsLoaded, setAppsLoaded] = useState(false);
-  const [config, setConfig] = useState({ pollIntervalSec: 2, autoCleanRam: false, autoCleanThresholdPct: 80 });
+  const [config, setConfig] = useState({
+    pollIntervalSec: 2,
+    autoCleanRam: false,
+    autoCleanThresholdPct: 80,
+    gameAutoBoost: false,
+    gameAutoCleanRam: true,
+    manualTimer05ms: false,
+  });
   const [appSettings, setAppSettings] = useState({ autoLaunch: false, startMinimized: false });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [busyAction, setBusyAction] = useState(null);
@@ -83,6 +96,7 @@ export default function App() {
 
     const u1 = api.onMetrics((data) => {
       if (data.metrics) setMetrics(data.metrics);
+      if (data.gaming) setGaming(data.gaming);
       if (data.processes) setProcesses(data.processes);
       if (data.config) setConfig((p) => ({ ...p, ...data.config }));
     });
@@ -98,6 +112,10 @@ export default function App() {
       if (res?.ok === false && res?.error) showToast(res.error);
     });
     const u7 = api.onAppSettings((s) => s && setAppSettings((p) => ({ ...p, ...s })));
+    const u8 = api.onPingResult?.((items) => {
+      setPingResults(items || []);
+      setPinging(false);
+    });
 
     api.requestAll();
     api.requestAppSettings();
@@ -110,6 +128,7 @@ export default function App() {
       u5?.();
       u6?.();
       u7?.();
+      u8?.();
     };
   }, [showToast]);
 
@@ -252,6 +271,28 @@ export default function App() {
                 setConfig((p) => ({ ...p, ...patch }));
                 window.systemHub?.setConfig(patch);
               }}
+            />
+          )}
+
+          {tab === 'gaming' && (
+            <GamingPanel
+              gaming={gaming}
+              config={config}
+              tweaks={tweaks}
+              isAdmin={isAdmin}
+              pingResults={pingResults}
+              pinging={pinging}
+              onUpdateConfig={(patch) => {
+                setConfig((p) => ({ ...p, ...patch }));
+                window.systemHub?.setConfig(patch);
+              }}
+              onApplyTweak={(id, val) => window.systemHub?.applyTweak(id, val)}
+              onPingServers={() => {
+                setPinging(true);
+                window.systemHub?.pingServers?.();
+              }}
+              onCleanCaches={() => window.systemHub?.cleanGameCaches?.()}
+              onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
             />
           )}
 
