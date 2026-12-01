@@ -132,7 +132,7 @@ export function SettingsModal({
           <div className="flex items-center justify-between gap-2">
             <div className="inline-flex items-center gap-1.5 text-[13.5px] font-bold">
               <Sparkles className="w-4 h-4 text-[#007AFF]" />
-              <span>Google Gemini ИИ (Google AI Studio)</span>
+              <span>ИИ-помощник и диагностика</span>
               <GlassTooltip
                 title="Работает без VPN на всём ПК"
                 text="Ключ сохраняется локально в AppData и никогда не уходит в GitHub. Для работы из РФ без общего VPN укажите URL вашего проекта Vercel (репо abdullah66999/systemhub-gemini-relay) или локальный прокси-порт."
@@ -142,7 +142,7 @@ export function SettingsModal({
 
           <div className="flex flex-col gap-1">
             <label className="text-[11.5px] font-medium text-[var(--text-secondary)] flex items-center gap-1">
-              <span>API-ключ Gemini</span>
+              <span>API-ключ (Google AI Studio)</span>
               <GlassTooltip title="Ключ Google AI Studio" text="Бесплатный ключ создаётся на aistudio.google.com/apikey. Хранится только на вашем компьютере." compact />
             </label>
             <div className="flex items-center gap-1.5">
@@ -223,7 +223,7 @@ export function SettingsModal({
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#007AFF] text-white text-[12px] font-semibold ios-spring cursor-pointer disabled:opacity-60"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${aiTesting ? 'animate-spin' : ''}`} />
-              {aiTesting ? 'Проверка…' : 'Проверить связь с Gemini'}
+              {aiTesting ? 'Проверка…' : 'Проверить связь с ИИ'}
             </button>
 
             {aiTestResult && (

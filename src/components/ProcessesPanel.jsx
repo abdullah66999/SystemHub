@@ -53,7 +53,7 @@ export function ProcessesPanel({ processes, onKillProcess, onAskAi }) {
             placeholder="Поиск по процессам и программам…"
             className="w-full bg-transparent outline-none text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)]"
           />
-          <GlassTooltip title="Диспетчер процессов" text="Системные процессы ядра (щит) защищены от выгрузки. Любую стороннюю программу можно закрыть полностью или спросить про неё у Gemini." compact />
+          <GlassTooltip title="Диспетчер процессов" text="Системные процессы ядра (щит) защищены от выгрузки. Любую стороннюю программу можно закрыть полностью или спросить про неё у ИИ." compact />
         </div>
         <span className="text-[12px] text-[var(--text-secondary)] tabular-nums shrink-0">
           Показано: {rows.length}
@@ -96,7 +96,7 @@ export function ProcessesPanel({ processes, onKillProcess, onAskAi }) {
               <th scope="col" className="text-right px-4 py-3 text-[12px] font-semibold text-[var(--text-secondary)] border-b border-[var(--glass-border-outer)]">
                 <span className="inline-flex items-center justify-end gap-1">
                   <span>Действие</span>
-                  <GlassTooltip title="Действия с процессом" text="«ИИ» — объяснит через Gemini, что это за файл. «Выгрузить» — полностью закроет все процессы программы и освободит ОЗУ." compact />
+                  <GlassTooltip title="Действия с процессом" text="«ИИ» — объяснит, что это за файл. «Выгрузить» — полностью закроет все процессы программы и освободит ОЗУ." compact />
                 </span>
               </th>
             </tr>
@@ -128,7 +128,7 @@ export function ProcessesPanel({ processes, onKillProcess, onAskAi }) {
                     <button
                       type="button"
                       onClick={() => onAskAi('process', p.name, `ОЗУ: ${p.ramMb} МБ, CPU: ${p.cpuPercent}%, процессов: ${p.count}`)}
-                      title="Узнать у Gemini, что это за процесс"
+                      title="Спросить у ИИ, что это за процесс"
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[11.5px] font-medium text-[#007AFF] ios-spring cursor-pointer"
                     >
                       <Sparkles className="w-3 h-3" />

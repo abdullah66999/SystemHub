@@ -42,7 +42,7 @@ export function AiDrawer({
             </div>
             <div>
               <div className="flex items-center gap-1.5 text-[15px] font-bold leading-tight">
-                <span>Gemini ИИ-Диагност</span>
+                <span>ИИ-диагностика</span>
                 <GlassTooltip
                   title="Умный помощник SystemHub"
                   text="Читает обезличенные цифры вашего ПК (CPU, RAM, пинг, трассировку, твики, процессы), объясняет причину лагов и предлагает готовые кнопки для фикса."
@@ -50,8 +50,7 @@ export function AiDrawer({
                 />
               </div>
               <div className="text-[11px] text-[var(--text-secondary)]">
-                Модель: {config?.geminiModel || 'gemini-3.1-flash-lite-preview'}
-                {config?.geminiRelayUrl ? ' · через Vercel-релей' : ''}
+                Анализ системы, FPS и сети
               </div>
             </div>
           </div>
@@ -82,10 +81,10 @@ export function AiDrawer({
         {!hasSetup && (
           <div className="rounded-2xl bg-[#FF9500]/12 px-4 py-3 text-[12.5px] flex flex-col gap-2">
             <div className="font-semibold text-[#c76a00] dark:text-[#fbbf24]">
-              Нужно подключить Google Gemini API
+              Нужно подключить ИИ-помощника
             </div>
             <div className="text-[var(--text-secondary)] leading-relaxed">
-              Вставьте свой API-ключ из Google AI Studio и (для работы без VPN) адрес вашего Vercel-релея в настройках.
+              Вставьте API-ключ в настройках (и при необходимости адрес вашего релея для работы без VPN).
             </div>
             <button
               type="button"
@@ -148,7 +147,7 @@ export function AiDrawer({
 
           {aiMessages.length === 0 && !aiExplain && (
             <div className="rounded-2xl bg-[var(--glass-subtle)] p-4 text-[12.5px] text-[var(--text-secondary)] leading-relaxed">
-              Нажмите любую кнопку выше или опишите проблему своими словами. Gemini посмотрит текущие метрики ПК, процессы, трассировку и подскажет, что конкретно исправить.
+              Нажмите любую кнопку выше или опишите проблему своими словами. ИИ проверит текущие метрики ПК, процессы, трассировку и подскажет, что конкретно исправить.
             </div>
           )}
 
@@ -214,7 +213,7 @@ export function AiDrawer({
 
           {aiLoading && (
             <div className="rounded-2xl bg-[var(--glass-subtle)] px-4 py-3 text-[12px] text-[var(--text-secondary)] animate-pulse">
-              Gemini анализирует состояние системы…
+              ИИ анализирует состояние системы…
             </div>
           )}
         </div>
@@ -230,7 +229,7 @@ export function AiDrawer({
           <button
             type="submit"
             disabled={aiLoading || !input.trim()}
-            aria-label="Отправить в Gemini"
+            aria-label="Отправить в ИИ"
             className="w-9 h-9 rounded-full bg-[#007AFF] text-white flex items-center justify-center ios-spring cursor-pointer disabled:opacity-45 shrink-0"
           >
             <Send className="w-4 h-4" />

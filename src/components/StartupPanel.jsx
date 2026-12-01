@@ -117,7 +117,7 @@ export function StartupPanel({
                 <button
                   type="button"
                   onClick={() => onAskAi('startup', item.name, `${item.scopeLabel}: ${item.command}`)}
-                  title="Спросить у Gemini, что это и можно ли отключить"
+                  title="Спросить у ИИ, что это и можно ли отключить"
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[11px] font-medium text-[#007AFF] ios-spring cursor-pointer shrink-0"
                 >
                   <Sparkles className="w-3 h-3" />

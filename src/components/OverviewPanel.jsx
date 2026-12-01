@@ -238,7 +238,7 @@ export function OverviewPanel({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[12px] font-semibold text-[#007AFF] ios-spring cursor-pointer shrink-0"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              Спросить Gemini
+              Спросить у ИИ
             </button>
           </div>
 

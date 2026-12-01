@@ -397,10 +397,10 @@ export default function App() {
             type="button"
             onClick={() => setAiOpen(true)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[12px] font-semibold text-[#007AFF] ios-spring cursor-pointer"
-            title="Открыть ИИ-помощник Google Gemini"
+            title="Открыть ИИ-помощник"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            Gemini ИИ
+            ИИ-помощник
           </button>
 
           <button

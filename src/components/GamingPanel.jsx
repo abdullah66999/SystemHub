@@ -63,7 +63,7 @@ export function GamingPanel({
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[11.5px] font-semibold text-[#007AFF] ios-spring cursor-pointer"
               >
                 <Sparkles className="w-3 h-3" />
-                Диагноз FPS
+                Спросить у ИИ
               </button>
               <span
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-semibold ${
@@ -142,7 +142,7 @@ export function GamingPanel({
         </div>
 
         {/* Тест пинга и джиттера до игровых серверов */}
-        <div className="liquid-glass rounded-[28px] p-5 flex flex-col justify-between gap-3">
+        <div className="liquid-glass rounded-[28px] p-5 flex flex-col gap-3">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2">
               <Wifi className="w-4.5 h-4.5 text-[#007AFF]" />
@@ -177,37 +177,64 @@ export function GamingPanel({
           </div>
 
           {pingResults.length === 0 ? (
-            <div className="rounded-2xl bg-[var(--glass-subtle)] px-4 py-10 text-center text-[12.5px] text-[var(--text-secondary)]">
-              Нажмите «Замер пинга», чтобы проверить задержку и потери пакетов до игровых регионов
+            <div className="flex-1 rounded-2xl bg-[var(--glass-subtle)] px-5 py-8 flex flex-col items-center justify-center text-center gap-2">
+              <Wifi className="w-6 h-6 text-[#007AFF] opacity-80" />
+              <div className="text-[13px] font-semibold">Проверьте задержку перед матчем</div>
+              <div className="text-[12px] text-[var(--text-secondary)] max-w-xs">
+                Нажмите «Замер пинга», чтобы увидеть пинг, джиттер и потери до серверов CS2 (Стокгольм, Варшава, Франкфурт, Вена, Москва) и ваших IP.
+              </div>
             </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {pingResults.map((r) => {
-                const ms = r.avgMs;
-                const badgeColor =
-                  !r.ok || ms === null
-                    ? 'text-[#FF3B30]'
-                    : ms <= 55
-                    ? 'text-[#1e9e42] dark:text-[#4ade80]'
-                    : ms <= 105
-                    ? 'text-[#FF9500]'
-                    : 'text-[#FF3B30]';
-                return (
-                  <div key={r.id || r.host} className="rounded-2xl bg-[var(--glass-subtle)] px-3.5 py-2.5 flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-[13px] font-semibold truncate">{r.name}</div>
-                      <div className="text-[11px] text-[var(--text-secondary)]">
-                        {r.ok ? `±${r.jitterMs} мс джиттер · потери ${r.lossPct}%` : 'Таймаут ICMP'}
-                      </div>
-                    </div>
-                    <span className={`text-[14px] font-bold tabular-nums shrink-0 ${badgeColor}`}>
-                      {r.ok && ms !== null ? `${ms} мс` : '—'}
+          ) : (() => {
+            const okList = pingResults.filter((r) => r.ok && r.avgMs !== null);
+            const bestSrv = okList.length ? [...okList].sort((a, b) => a.avgMs - b.avgMs)[0] : null;
+            const hasLoss = okList.some((r) => (r.lossPct || 0) > 0);
+            return (
+              <div className="flex-1 flex flex-col justify-between gap-2.5">
+                {bestSrv && (
+                  <div className="rounded-2xl bg-[#34C759]/12 px-3.5 py-2 flex items-center justify-between gap-2 text-[12px]">
+                    <span className="text-[var(--text-secondary)] truncate">
+                      Лучший узел: <strong className="text-[var(--text-primary)]">{bestSrv.name}</strong>
+                    </span>
+                    <span className="font-bold text-[#1e9e42] dark:text-[#4ade80] tabular-nums shrink-0">
+                      {bestSrv.avgMs} мс · ±{bestSrv.jitterMs} мс
                     </span>
                   </div>
-                );
-              })}
-            </div>
-          )}
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {pingResults.map((r) => {
+                    const ms = r.avgMs;
+                    const badgeColor =
+                      !r.ok || ms === null
+                        ? 'text-[#FF3B30]'
+                        : ms <= 55
+                        ? 'text-[#1e9e42] dark:text-[#4ade80]'
+                        : ms <= 105
+                        ? 'text-[#FF9500]'
+                        : 'text-[#FF3B30]';
+                    return (
+                      <div key={r.id || r.host} className="rounded-2xl bg-[var(--glass-subtle)] px-3.5 py-2.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-semibold truncate">{r.name}</div>
+                          <div className="text-[11px] text-[var(--text-secondary)] truncate tabular-nums">
+                            {r.ok ? `±${r.jitterMs} мс · потери ${r.lossPct}%` : 'Таймаут ICMP'}
+                          </div>
+                        </div>
+                        <span className={`text-[14px] font-bold tabular-nums shrink-0 ${badgeColor}`}>
+                          {r.ok && ms !== null ? `${ms} мс` : '—'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="rounded-2xl bg-[var(--glass-subtle)] px-3.5 py-2 flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
+                  <span>Статус соединения: {hasLoss ? 'замечены потери пакетов' : 'потерь пакетов нет (0%)'}</span>
+                  <span className="tabular-nums">Узлов: {pingResults.length}</span>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </div>
 
