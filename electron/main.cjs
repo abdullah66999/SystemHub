@@ -504,6 +504,7 @@ app.on('before-quit', () => {
   if (daemonProc && !daemonProc.killed) {
     try { daemonProc.kill(); } catch {}
   }
+  setTimeout(() => app.exit(0), 400);
 });
 
 app.on('window-all-closed', () => {});
