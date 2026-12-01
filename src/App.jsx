@@ -12,6 +12,7 @@ import {
   X,
   ShieldCheck,
   ShieldAlert,
+  Shield,
   Network,
   HardDrive,
   Sparkles,
@@ -20,6 +21,7 @@ import { OverviewPanel } from './components/OverviewPanel.jsx';
 import { GamingPanel } from './components/GamingPanel.jsx';
 import { NetworkPanel } from './components/NetworkPanel.jsx';
 import { DiskPanel } from './components/DiskPanel.jsx';
+import { AntivirusPanel } from './components/AntivirusPanel.jsx';
 import { ProcessesPanel } from './components/ProcessesPanel.jsx';
 import { StartupPanel } from './components/StartupPanel.jsx';
 import { TweaksPanel } from './components/TweaksPanel.jsx';
@@ -32,6 +34,7 @@ const NAV_ITEMS = [
   { id: 'gaming', label: 'Игры и FPS', icon: Gamepad2 },
   { id: 'network', label: 'Пинг и сеть', icon: Network },
   { id: 'disk', label: 'Диск и чистка', icon: HardDrive },
+  { id: 'antivirus', label: 'Антивирус и ИИ', icon: Shield },
   { id: 'processes', label: 'Процессы', icon: ListTree },
   { id: 'startup', label: 'Автозагрузка', icon: Power },
   { id: 'tweaks', label: 'Твики и Анти-ИИ', icon: Sliders },
@@ -77,6 +80,14 @@ export default function App() {
   const [diskAnalysis, setDiskAnalysis] = useState(null);
   const [analyzingDisk, setAnalyzingDisk] = useState(false);
 
+  const [avStatus, setAvStatus] = useState(null);
+  const [avScanResult, setAvScanResult] = useState(null);
+  const [avQuarantine, setAvQuarantine] = useState([]);
+  const [avAlerts, setAvAlerts] = useState([]);
+  const [avScanning, setAvScanning] = useState(false);
+  const [avAiVerdicts, setAvAiVerdicts] = useState({});
+  const [avAiLoadingTarget, setAvAiLoadingTarget] = useState(null);
+
   const [aiOpen, setAiOpen] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiMessages, setAiMessages] = useState([]);
@@ -92,6 +103,7 @@ export default function App() {
     gameFocusBg: false,
     manualTimer05ms: false,
     wifiAntiScanOnGame: true,
+    antivirusGuard: false,
     customServers: [],
     geminiApiKey: '',
     geminiRelayUrl: '',
@@ -177,6 +189,7 @@ export default function App() {
       if (res?.action === 'scan_junk') setScanningJunk(false);
       if (res?.action === 'clean_junk') setCleaningJunk(false);
       if (res?.action === 'analyze_disk') setAnalyzingDisk(false);
+      if (res?.action === 'av_scan_system' || res?.action === 'av_scan_path') setAvScanning(false);
       if (res?.ok === false && res?.error) showToast(res.error);
     });
     const u7 = api.onAppSettings((s) => s && setAppSettings((p) => ({ ...p, ...s })));
@@ -223,12 +236,31 @@ export default function App() {
         setAiMessages((prev) => [...prev, { role: 'ai', error: res?.error || 'Не удалось получить ответ от Gemini' }]);
       }
     });
+    const u19 = api.onAvStatus?.((st) => setAvStatus(st || null));
+    const u20 = api.onAvScanResult?.((res) => {
+      setAvScanning(false);
+      if (res?.ok) setAvScanResult(res);
+    });
+    const u21 = api.onAvQuarantine?.((items) => setAvQuarantine(items || []));
+    const u22 = api.onAvAlert?.((items) => {
+      if (items?.length) {
+        setAvAlerts((prev) => [...items, ...prev].slice(0, 10));
+      }
+    });
+    const u23 = api.onAvAiResult?.((res) => {
+      setAvAiLoadingTarget(null);
+      if (res?.ok && res?.data && res?.target) {
+        setAvAiVerdicts((prev) => ({ ...prev, [res.target]: res.data }));
+      } else if (res?.error) {
+        showToast(res.error);
+      }
+    });
 
     api.requestAll();
     api.requestAppSettings();
 
     return () => {
-      [u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u17, u18].forEach((fn) => fn?.());
+      [u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u17, u18, u19, u20, u21, u22, u23].forEach((fn) => fn?.());
     };
   }, [showToast]);
 
@@ -347,7 +379,7 @@ export default function App() {
     if (next === 'network' && !networkInfo) {
       window.systemHub?.refreshNetwork?.();
     }
-    if (!document.startViewTransition) {
+    if (!document.startViewTransition || document.hidden) {
       setTab(next);
       return;
     }
@@ -450,7 +482,10 @@ export default function App() {
                   }`}
                 >
                   <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#007AFF]' : ''}`} />
-                  <span className="truncate">{item.label}</span>
+                  <span className="truncate flex-1">{item.label}</span>
+                  {item.id === 'antivirus' && avAlerts.length > 0 && (
+                    <span className="w-2 h-2 rounded-full bg-[#FF3B30] shrink-0" />
+                  )}
                 </button>
               );
             })}
@@ -639,6 +674,56 @@ export default function App() {
                 setAnalyzingDisk(true);
                 window.systemHub?.analyzeDisk?.(drive);
               }}
+              onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
+            />
+          )}
+
+          {tab === 'antivirus' && (
+            <AntivirusPanel
+              avStatus={avStatus}
+              avScanResult={avScanResult}
+              avQuarantine={avQuarantine}
+              avAlerts={avAlerts}
+              avAiVerdicts={avAiVerdicts}
+              avAiLoadingTarget={avAiLoadingTarget}
+              scanning={avScanning}
+              config={config}
+              isAdmin={isAdmin}
+              onScanSystem={(mode) => {
+                setAvScanning(true);
+                window.systemHub?.avScanSystem?.(mode);
+              }}
+              onScanPath={(targetPath) => {
+                setAvScanning(true);
+                window.systemHub?.avScanPath?.(targetPath);
+              }}
+              onPickFile={async () => {
+                const picked = await window.systemHub?.pickAvTarget?.('file');
+                if (picked) {
+                  setAvScanning(true);
+                  window.systemHub?.avScanPath?.(picked);
+                }
+              }}
+              onPickFolder={async () => {
+                const picked = await window.systemHub?.pickAvTarget?.('folder');
+                if (picked) {
+                  setAvScanning(true);
+                  window.systemHub?.avScanPath?.(picked);
+                }
+              }}
+              onQuarantine={(p, reason) => window.systemHub?.avQuarantine?.(p, reason)}
+              onRestore={(id) => window.systemHub?.avRestore?.(id)}
+              onDeleteQuarantine={(id) => window.systemHub?.avDeleteQuarantine?.(id)}
+              onAskAi={(finding) => {
+                const key = finding.path || finding.name;
+                setAvAiLoadingTarget(key);
+                window.systemHub?.avAiAnalyze?.(finding);
+              }}
+              onUpdateConfig={(patch) => {
+                setConfig((p) => ({ ...p, ...patch }));
+                window.systemHub?.setConfig(patch);
+              }}
+              onDismissAlerts={() => setAvAlerts([])}
               onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
             />
           )}

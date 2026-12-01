@@ -15,6 +15,7 @@ types = None
 httpx = None
 _AiDiagnosisResponse = None
 _AiItemExplain = None
+_AiSecurityVerdict = None
 
 SYSTEM_PROMPT = (
     "Ты — встроенный игровой ИИ-диагност приложения SystemHub (Windows 10/11). "
@@ -30,7 +31,7 @@ SYSTEM_PROMPT = (
 
 
 def _ensure_sdk():
-    global _LOADED, genai, types, httpx, _AiDiagnosisResponse, _AiItemExplain
+    global _LOADED, genai, types, httpx, _AiDiagnosisResponse, _AiItemExplain, _AiSecurityVerdict
     if _LOADED:
         return
     with _IMPORT_LOCK:
@@ -71,11 +72,18 @@ def _ensure_sdk():
             safety: Literal["safe_to_close", "keep_running", "caution"]
             explanation: str
 
+        class AiSecurityVerdict(BaseModel):
+            verdict: Literal["malware", "suspicious", "safe"]
+            headline: str
+            explanation: str
+            recommendedAction: Literal["quarantine", "keep", "inspect"]
+
         genai = _genai
         types = _types
         httpx = _httpx
         _AiDiagnosisResponse = AiDiagnosisResponse
         _AiItemExplain = AiItemExplain
+        _AiSecurityVerdict = AiSecurityVerdict
         _LOADED = True
 
 
@@ -242,3 +250,32 @@ class AiEngine:
             return {"ok": True, "data": parsed, "name": name}
         except Exception as e:
             return {"ok": False, "error": self._friendly_error(e)}
+
+    def analyze_security_finding(self, cfg: dict, finding: dict) -> dict:
+        """ИИ-анализ подозрительного файла, процесса, задачи планировщика или скрипта."""
+        try:
+            client = self._build_client(
+                cfg.get("geminiApiKey", ""),
+                cfg.get("geminiRelayUrl", ""),
+                cfg.get("geminiProxyUrl", ""),
+            )
+            model = (cfg.get("geminiModel") or self.DEFAULT_MODEL).strip()
+            prompt = (
+                "Ты — аналитик кибербезопасности Windows в SystemHub. Простым и понятным русским языком разбери находку антивируса "
+                "и скажи честно: это реальная угроза (стилер/майнер/ратник/троян), подозрительный инструмент (мод/анлокер/скрипт без подписи) или безопасный системный компонент.\n"
+                f"Данные находки (JSON):\n{json.dumps(finding, ensure_ascii=False)}"
+            )
+            resp, _ = self._generate_with_fallback(
+                client,
+                model,
+                prompt,
+                {
+                    "system_instruction": SYSTEM_PROMPT,
+                    "response_mime_type": "application/json",
+                    "response_json_schema": _AiSecurityVerdict.model_json_schema(),
+                },
+            )
+            parsed = json.loads(resp.text)
+            return {"ok": True, "data": parsed, "target": finding.get("path") or finding.get("name")}
+        except Exception as e:
+            return {"ok": False, "error": self._friendly_error(e), "target": finding.get("path") or finding.get("name")}

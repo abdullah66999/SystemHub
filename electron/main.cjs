@@ -9,6 +9,7 @@ const {
   ipcMain,
   nativeImage,
   protocol,
+  dialog,
 } = require('electron');
 
 function isCurrentProcessAdmin() {
@@ -80,6 +81,8 @@ let latestTraceroute = null;
 let latestBufferbloat = null;
 let latestJunkScan = null;
 let latestDiskAnalysis = null;
+let latestAvStatus = null;
+let latestAvQuarantine = null;
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const APP_DIR = app.isPackaged ? app.getAppPath() : ROOT_DIR;
@@ -147,6 +150,8 @@ function sendCachedSnapshot(targetWin) {
   if (latestBufferbloat) wc.send('daemon:bufferbloat', latestBufferbloat);
   if (latestJunkScan) wc.send('daemon:junk-scan', latestJunkScan);
   if (latestDiskAnalysis) wc.send('daemon:disk-analysis', latestDiskAnalysis);
+  if (latestAvStatus) wc.send('daemon:av-status', latestAvStatus);
+  if (latestAvQuarantine) wc.send('daemon:av-quarantine', latestAvQuarantine);
   wc.send('app:settings', appSettings);
 }
 
@@ -264,6 +269,18 @@ function startPythonDaemon() {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:ai-response', msg);
         } else if (msg.type === 'ai_explain_result') {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:ai-explain', msg);
+        } else if (msg.type === 'av_status') {
+          latestAvStatus = msg;
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-status', msg);
+        } else if (msg.type === 'av_scan_result') {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-scan', msg);
+        } else if (msg.type === 'av_quarantine') {
+          latestAvQuarantine = msg.items || [];
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-quarantine', latestAvQuarantine);
+        } else if (msg.type === 'av_ai_result') {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-ai', msg);
+        } else if (msg.type === 'av_alert') {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-alert', msg.items || []);
         } else if (msg.type === 'action_result') {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:action-result', msg);
         } else if (msg.type === 'toast') {
@@ -395,6 +412,16 @@ ipcMain.on('app:get-settings', () => {
 
 ipcMain.on('app:set-settings', (_, patch) => {
   if (patch && typeof patch === 'object') saveAppSettings(patch);
+});
+
+ipcMain.handle('av:pick-target', async (_, kind) => {
+  const properties = kind === 'folder' ? ['openDirectory'] : ['openFile'];
+  const res = await dialog.showOpenDialog(mainWindow || undefined, {
+    title: kind === 'folder' ? 'Выберите папку для проверки' : 'Выберите файл для проверки',
+    properties,
+  });
+  if (res.canceled || !res.filePaths?.length) return null;
+  return res.filePaths[0];
 });
 
 let relaunchInProgress = false;

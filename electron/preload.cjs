@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 function makeListener(channel) {
   return (cb) => {
@@ -51,6 +51,18 @@ contextBridge.exposeInMainWorld('systemHub', {
   aiChat: (message, history) => ipcRenderer.send('daemon:command', { action: 'ai_chat', message, history }),
   aiExplain: (kind, name, detail) => ipcRenderer.send('daemon:command', { action: 'ai_explain', kind, name, detail }),
 
+  avStatus: () => ipcRenderer.send('daemon:command', { action: 'av_status' }),
+  avScanSystem: (mode = 'quick') => ipcRenderer.send('daemon:command', { action: 'av_scan_system', mode }),
+  avScanPath: (path) => ipcRenderer.send('daemon:command', { action: 'av_scan_path', path }),
+  avQuarantine: (path, reason) => ipcRenderer.send('daemon:command', { action: 'av_quarantine', path, reason }),
+  avRestore: (id) => ipcRenderer.send('daemon:command', { action: 'av_restore', id }),
+  avDeleteQuarantine: (id) => ipcRenderer.send('daemon:command', { action: 'av_delete_quarantine', id }),
+  avAiAnalyze: (finding) => ipcRenderer.send('daemon:command', { action: 'av_ai_analyze', finding }),
+  pickAvTarget: (kind) => ipcRenderer.invoke('av:pick-target', kind),
+  getDroppedFilePath: (file) => {
+    try { return webUtils.getPathForFile(file); } catch { return ''; }
+  },
+
   refreshApps: () => ipcRenderer.send('daemon:command', { action: 'refresh_apps' }),
   removeApps: (packageIds) => ipcRenderer.send('daemon:command', { action: 'remove_apps', packageIds }),
 
@@ -78,6 +90,11 @@ contextBridge.exposeInMainWorld('systemHub', {
   onAiTest: makeListener('daemon:ai-test'),
   onAiResponse: makeListener('daemon:ai-response'),
   onAiExplain: makeListener('daemon:ai-explain'),
+  onAvStatus: makeListener('daemon:av-status'),
+  onAvScanResult: makeListener('daemon:av-scan'),
+  onAvQuarantine: makeListener('daemon:av-quarantine'),
+  onAvAiResult: makeListener('daemon:av-ai'),
+  onAvAlert: makeListener('daemon:av-alert'),
   onActionResult: makeListener('daemon:action-result'),
   onToast: makeListener('daemon:toast'),
   onAppSettings: makeListener('app:settings'),

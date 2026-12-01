@@ -32,6 +32,7 @@ from gaming_engine import GamingEngine
 from network_engine import NetworkEngine
 from disk_cleaner import scan_junk_categories, clean_junk_categories, analyze_disk_space
 from ai_engine import AiEngine
+from antivirus_engine import AntivirusEngine
 
 DEFAULT_CONFIG = {
     "pollIntervalSec": 2,
@@ -43,6 +44,7 @@ DEFAULT_CONFIG = {
     "gameFocusBg": False,
     "manualTimer05ms": False,
     "wifiAntiScanOnGame": True,
+    "antivirusGuard": False,
     "customServers": [],
     "geminiApiKey": "",
     "geminiRelayUrl": "",
@@ -66,6 +68,7 @@ class SystemHubDaemon:
         self.gaming = GamingEngine(DATA_DIR)
         self.network = NetworkEngine(DATA_DIR)
         self.ai = AiEngine()
+        self.antivirus = AntivirusEngine(DATA_DIR)
 
         self._last_metrics = None
         self._last_gaming = None
@@ -95,7 +98,11 @@ class SystemHubDaemon:
             pass
 
     def _send(self, msg: dict):
+        if self._stop.is_set() or sys.stdout.closed:
+            return
         with self._stdout_lock:
+            if self._stop.is_set() or sys.stdout.closed:
+                return
             try:
                 sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
@@ -207,7 +214,15 @@ class SystemHubDaemon:
                         self._send({"type": "startup_list", "items": list_startup_items()})
                         self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
                         self._emit_network_snapshot()
+                        self._send({"type": "av_status", **self.antivirus.get_status()})
+                        self._send({"type": "av_quarantine", "items": self.antivirus.list_quarantine()})
                     threading.Thread(target=_init_lists, daemon=True).start()
+
+                av_alerts = self.antivirus.check_background_guard(bool(self.config.get("antivirusGuard")))
+                if av_alerts:
+                    self._send({"type": "av_alert", "items": av_alerts})
+                    first = av_alerts[0]
+                    self._send({"type": "toast", "body": f"Охранник: подозрительный запуск {first.get('name')}!"})
 
                 self._send(payload)
                 tick += 1
@@ -607,6 +622,85 @@ class SystemHubDaemon:
                 self._send({"type": "ai_explain_result", **res})
             threading.Thread(target=_bg, daemon=True).start()
 
+        elif action == "av_status":
+            def _bg():
+                self._send({"type": "av_status", **self.antivirus.get_status()})
+                self._send({"type": "av_quarantine", "items": self.antivirus.list_quarantine()})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "av_scan_system":
+            mode = cmd.get("mode", "quick")
+            def _bg():
+                res = self.antivirus.scan_system(mode)
+                self._send({"type": "av_scan_result", **res})
+                self._send({"type": "av_status", **self.antivirus.get_status()})
+                self._send({"type": "action_result", "action": action, **res})
+                if res.get("threatsCount", 0) > 0:
+                    self._send({"type": "toast", "body": f"Найдено угроз: {res['threatsCount']} · подозрительных: {res.get('suspiciousCount', 0)}"})
+                elif res.get("suspiciousCount", 0) > 0:
+                    self._send({"type": "toast", "body": f"Угроз не найдено · есть {res['suspiciousCount']} подозрительных объектов"})
+                else:
+                    self._send({"type": "toast", "body": f"Проверка завершена ({res.get('scannedObjects', 0)} объектов) — угроз не найдено"})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "av_scan_path":
+            target_path = cmd.get("path", "")
+            def _bg():
+                res = self.antivirus.scan_target_path(target_path)
+                self._send({"type": "av_scan_result", **res})
+                self._send({"type": "action_result", "action": action, **res})
+                if not res.get("ok"):
+                    return
+                if res.get("threatsCount", 0) > 0:
+                    self._send({"type": "toast", "body": f"Внимание: найдено угроз {res['threatsCount']}!"})
+                elif res.get("suspiciousCount", 0) > 0:
+                    self._send({"type": "toast", "body": f"Обнаружены подозрительные признаки ({res['suspiciousCount']})"})
+                else:
+                    self._send({"type": "toast", "body": f"Проверено ({res.get('scannedFiles', 1)}) — чисто"})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "av_quarantine":
+            path_to_q = cmd.get("path", "")
+            reason = cmd.get("reason", "")
+            def _bg():
+                res = self.antivirus.quarantine_file(path_to_q, reason)
+                if res.get("ok"):
+                    self._send({"type": "av_quarantine", "items": res.get("items", [])})
+                    self._send({"type": "av_status", **self.antivirus.get_status()})
+                    self._send({"type": "toast", "body": "Файл остановлен и изолирован в карантин"})
+                self._send({"type": "action_result", "action": action, **res})
+                self._poll_trigger.set()
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "av_restore":
+            qid = cmd.get("id", "")
+            def _bg():
+                res = self.antivirus.restore_quarantine(qid)
+                if res.get("ok"):
+                    self._send({"type": "av_quarantine", "items": res.get("items", [])})
+                    self._send({"type": "av_status", **self.antivirus.get_status()})
+                    self._send({"type": "toast", "body": "Файл восстановлен из карантина"})
+                self._send({"type": "action_result", "action": action, **res})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "av_delete_quarantine":
+            qid = cmd.get("id", "")
+            def _bg():
+                res = self.antivirus.delete_quarantine(qid)
+                if res.get("ok"):
+                    self._send({"type": "av_quarantine", "items": res.get("items", [])})
+                    self._send({"type": "av_status", **self.antivirus.get_status()})
+                    self._send({"type": "toast", "body": "Файл удалён из карантина навсегда"})
+                self._send({"type": "action_result", "action": action, **res})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "av_ai_analyze":
+            finding = cmd.get("finding") or {}
+            def _bg():
+                res = self.ai.analyze_security_finding(self.config, finding)
+                self._send({"type": "av_ai_result", **res})
+            threading.Thread(target=_bg, daemon=True).start()
+
         elif action == "quit":
             self._stop_live_ping()
             self.gaming.restore_background_priorities()
@@ -634,6 +728,8 @@ class SystemHubDaemon:
             pass
         finally:
             self._stop.set()
+            self._poll_trigger.set()
+            poll_thread.join(timeout=1.5)
 
 
 if __name__ == "__main__":
