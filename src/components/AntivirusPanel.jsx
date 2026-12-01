@@ -82,7 +82,7 @@ export function AntivirusPanel({
 
   const isScanning = Boolean(scanningMode);
   const findings = avScanResult?.findings || [];
-  const rulesCount = avStatus?.yaraRulesCount || 8;
+  const rulesCount = avStatus?.yaraRulesCount || 5084;
   const threatsTotal = (avScanResult?.threatsCount || 0) + avAlerts.length;
 
   return (
@@ -125,14 +125,14 @@ export function AntivirusPanel({
                 disabled={updatingRules || isScanning}
                 onClick={onUpdateRules}
                 className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[11.5px] font-semibold text-[#007AFF] ios-spring cursor-pointer disabled:opacity-50"
-                title="Скачать свежую открытую базу YARA-Forge Core (~1.6 МБ, 5000+ правил сообщества)"
+                title="Обновить встроенную базу YARA-Forge Core с GitHub при наличии интернета"
               >
                 {updatingRules ? <Loader2 className="w-3 h-3 animate-spin" /> : <Download className="w-3 h-3" />}
                 {updatingRules
-                  ? 'Загрузка базы…'
-                  : avStatus?.hasYaraForge
-                  ? `Обновить YARA-Forge (${avStatus.yaraForgeUpdated || 'OK'})`
-                  : 'Скачать базу YARA-Forge (+5000 правил)'}
+                  ? 'Обновление…'
+                  : avStatus?.yaraForgeUpdated && avStatus.yaraForgeUpdated !== 'встроена'
+                  ? `Обновить базу (${avStatus.yaraForgeUpdated})`
+                  : 'Обновить базу (встроена)'}
               </button>
             </div>
           </div>

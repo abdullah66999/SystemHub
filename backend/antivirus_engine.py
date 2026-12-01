@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -292,12 +293,14 @@ class AntivirusEngine:
         self.quarantine_dir = os.path.join(data_dir, "quarantine")
         self.quarantine_index = os.path.join(self.quarantine_dir, "index.json")
         self.yara_forge_path = os.path.join(data_dir, "yara-forge-core.yar")
+        self.yara_compiled_path = os.path.join(data_dir, "yara-forge-compiled.yrx")
         self.yara_meta_path = os.path.join(data_dir, "yara-forge-meta.json")
         self.custom_rules_path = os.path.join(data_dir, "yara_rules.yar")
         os.makedirs(self.quarantine_dir, exist_ok=True)
 
         self._rules = None
         self._rules_count = 0
+        self._has_forge = False
         self._yara_forge_updated = ""
         self._sig_cache = {}
         self._static_cache = {}
@@ -307,34 +310,112 @@ class AntivirusEngine:
         self._last_guard_check = 0.0
         self._last_scan_report = None
 
+    @staticmethod
+    def _find_bundled_forge_zip() -> str:
+        here = os.path.dirname(os.path.abspath(__file__))
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        for cand in (
+            os.path.abspath(os.path.join(exe_dir, "..", "assets", "yara-forge-core.zip")),
+            os.path.abspath(os.path.join(here, "..", "assets", "yara-forge-core.zip")),
+            os.path.abspath(os.path.join(here, "..", "public", "assets", "yara-forge-core.zip")),
+        ):
+            if os.path.isfile(cand):
+                return cand
+        return ""
+
+    def _load_forge_source(self) -> tuple:
+        """Возвращает (yar_text, updated_label, source_sig) из локальной или встроенной базы YARA-Forge."""
+        if os.path.isfile(self.yara_forge_path):
+            try:
+                st = os.stat(self.yara_forge_path)
+                with open(self.yara_forge_path, "r", encoding="utf-8", errors="ignore") as f:
+                    txt = f.read()
+                label = ""
+                if os.path.isfile(self.yara_meta_path):
+                    with open(self.yara_meta_path, "r", encoding="utf-8") as mf:
+                        label = json.load(mf).get("updatedAt", "")
+                return txt, (label or "обновлена"), f"ext:{st.st_size}:{int(st.st_mtime)}"
+            except Exception:
+                pass
+
+        bundled = self._find_bundled_forge_zip()
+        if bundled:
+            try:
+                st = os.stat(bundled)
+                with zipfile.ZipFile(bundled, "r") as zf:
+                    member = next((n for n in zf.namelist() if n.endswith(".yar")), None)
+                    if member:
+                        txt = zf.read(member).decode("utf-8", errors="replace")
+                        return txt, "встроена", f"zip:{st.st_size}:{int(st.st_mtime)}"
+            except Exception:
+                pass
+        return "", "", "none"
+
     def _ensure_yara(self, force_reload: bool = False):
         if self._rules is not None and not force_reload:
             return self._rules
         if yara_x is None:
             return None
         try:
+            forge_txt, forge_label, src_sig = self._load_forge_source()
+            builtin_cnt = BUILTIN_YARA_RULES.count("\nrule ") + 1
+
+            # Быстрая загрузка бинарного кэша (.yrx), если база не менялась
+            if (
+                not force_reload
+                and not os.path.isfile(self.custom_rules_path)
+                and os.path.isfile(self.yara_compiled_path)
+                and os.path.isfile(self.yara_meta_path)
+            ):
+                try:
+                    with open(self.yara_meta_path, "r", encoding="utf-8") as mf:
+                        meta = json.load(mf)
+                    if meta.get("cacheSig") == src_sig and meta.get("totalRules"):
+                        with open(self.yara_compiled_path, "rb") as cf:
+                            self._rules = yara_x.Rules.deserialize_from(cf)
+                        self._rules_count = int(meta["totalRules"])
+                        self._has_forge = bool(src_sig != "none")
+                        self._yara_forge_updated = forge_label
+                        return self._rules
+                except Exception:
+                    pass
+
             comp = yara_x.Compiler(relaxed_re_syntax=True)
             comp.ignore_invalid_rules(True)
             comp.add_source(BUILTIN_YARA_RULES)
-            rules_count = BUILTIN_YARA_RULES.count("\nrule ") + 1
+            rules_count = builtin_cnt
 
-            for extra_path in (self.yara_forge_path, self.custom_rules_path):
-                if os.path.isfile(extra_path):
-                    try:
-                        with open(extra_path, "r", encoding="utf-8", errors="ignore") as f:
-                            extra = f.read()
-                        if extra.strip():
-                            comp.add_source(extra)
-                            rules_count += extra.count("\nrule ")
-                    except Exception:
-                        pass
+            if forge_txt.strip():
+                comp.add_source(forge_txt)
+                rules_count += forge_txt.count("\nrule ")
+                self._has_forge = True
+
+            if os.path.isfile(self.custom_rules_path):
+                try:
+                    with open(self.custom_rules_path, "r", encoding="utf-8", errors="ignore") as f:
+                        extra = f.read()
+                    if extra.strip():
+                        comp.add_source(extra)
+                        rules_count += extra.count("\nrule ")
+                except Exception:
+                    pass
 
             self._rules = comp.build()
             self._rules_count = rules_count
-            if os.path.isfile(self.yara_meta_path):
+            self._yara_forge_updated = forge_label
+
+            # Сохраняем скомпилированный кэш для мгновенных запусков в будущем
+            if not os.path.isfile(self.custom_rules_path):
                 try:
-                    with open(self.yara_meta_path, "r", encoding="utf-8") as mf:
-                        self._yara_forge_updated = json.load(mf).get("updatedAt", "")
+                    with open(self.yara_compiled_path, "wb") as cf:
+                        self._rules.serialize_into(cf)
+                    meta_obj = {}
+                    if os.path.isfile(self.yara_meta_path):
+                        with open(self.yara_meta_path, "r", encoding="utf-8") as mf:
+                            meta_obj = json.load(mf)
+                    meta_obj.update({"cacheSig": src_sig, "totalRules": rules_count})
+                    with open(self.yara_meta_path, "w", encoding="utf-8") as mf:
+                        json.dump(meta_obj, mf, ensure_ascii=False)
                 except Exception:
                     pass
         except Exception:
@@ -355,7 +436,6 @@ class AntivirusEngine:
                 return {"ok": False, "error": "В архиве YARA-Forge не найден .yar файл"}
             yar_text = zf.read(target_member).decode("utf-8", errors="replace")
 
-            # Проверяем компиляцию перед сохранением на диск
             comp = yara_x.Compiler(relaxed_re_syntax=True)
             comp.ignore_invalid_rules(True)
             comp.add_source(BUILTIN_YARA_RULES)
@@ -364,12 +444,29 @@ class AntivirusEngine:
 
             with open(self.yara_forge_path, "w", encoding="utf-8") as out:
                 out.write(yar_text)
+            st = os.stat(self.yara_forge_path)
             updated_at = time.strftime("%d.%m.%Y %H:%M")
+            total_rules = BUILTIN_YARA_RULES.count("\nrule ") + 1 + yar_text.count("\nrule ")
+            try:
+                with open(self.yara_compiled_path, "wb") as cf:
+                    built.serialize_into(cf)
+            except Exception:
+                pass
             with open(self.yara_meta_path, "w", encoding="utf-8") as mf:
-                json.dump({"updatedAt": updated_at, "rules": yar_text.count("\nrule ")}, mf)
+                json.dump(
+                    {
+                        "updatedAt": updated_at,
+                        "rules": yar_text.count("\nrule "),
+                        "cacheSig": f"ext:{st.st_size}:{int(st.st_mtime)}",
+                        "totalRules": total_rules,
+                    },
+                    mf,
+                    ensure_ascii=False,
+                )
 
             self._rules = built
-            self._rules_count = BUILTIN_YARA_RULES.count("\nrule ") + 1 + yar_text.count("\nrule ")
+            self._rules_count = total_rules
+            self._has_forge = True
             self._yara_forge_updated = updated_at
             self._static_cache.clear()
             return {
@@ -387,7 +484,7 @@ class AntivirusEngine:
         return {
             "yaraReady": self._rules is not None,
             "yaraRulesCount": self._rules_count,
-            "hasYaraForge": os.path.isfile(self.yara_forge_path),
+            "hasYaraForge": self._has_forge,
             "yaraForgeUpdated": self._yara_forge_updated,
             "pefileReady": pefile is not None,
             "quarantineCount": len(quarantine),
