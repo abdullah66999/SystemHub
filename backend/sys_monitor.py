@@ -15,6 +15,7 @@ PROTECTED_PROCESSES = {
     "system",
     "system idle process",
     "registry",
+    "memcompression",
     "smss.exe",
     "csrss.exe",
     "wininit.exe",
@@ -52,11 +53,11 @@ def is_admin() -> bool:
         return False
 
 
-def _enable_privilege(priv_name: str):
-    """Включает привилегию процесса Windows (например, SeProfileSingleProcessPrivilege для чистки Standby RAM)."""
+def _enable_privilege(priv_name: str) -> bool:
+    """Включает привилегию процесса Windows (использует use_last_error=True и точные 64-бит сигнатуры)."""
     try:
-        advapi32 = ctypes.windll.advapi32
-        kernel32 = ctypes.windll.kernel32
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         TOKEN_ADJUST_PRIVILEGES = 0x0020
         TOKEN_QUERY = 0x0008
         SE_PRIVILEGE_ENABLED = 0x00000002
@@ -70,6 +71,19 @@ def _enable_privilege(priv_name: str):
         class TOKEN_PRIVILEGES(ctypes.Structure):
             _fields_ = [("PrivilegeCount", wintypes.DWORD), ("Privileges", LUID_AND_ATTRIBUTES * 1)]
 
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(LUID)]
+        advapi32.LookupPrivilegeValueW.restype = wintypes.BOOL
+        advapi32.AdjustTokenPrivileges.argtypes = [
+            wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(TOKEN_PRIVILEGES),
+            wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        advapi32.AdjustTokenPrivileges.restype = wintypes.BOOL
+
         h_token = wintypes.HANDLE()
         if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, ctypes.byref(h_token)):
             return False
@@ -81,8 +95,9 @@ def _enable_privilege(priv_name: str):
             tp.PrivilegeCount = 1
             tp.Privileges[0].Luid = luid
             tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
-            advapi32.AdjustTokenPrivileges(h_token, False, ctypes.byref(tp), 0, None, None)
-            return kernel32.GetLastError() == 0
+            ctypes.set_last_error(0)
+            ok = advapi32.AdjustTokenPrivileges(h_token, False, ctypes.byref(tp), 0, None, None)
+            return bool(ok and ctypes.get_last_error() == 0)
         finally:
             kernel32.CloseHandle(h_token)
     except Exception:
@@ -264,35 +279,56 @@ class SystemMonitor:
 
     @staticmethod
     def purge_standby_list() -> dict:
-        """Сбрасывает только кэшированную память Standby (ISLC-режим) без тормозов открытой игры."""
+        """Сбрасывает кэшированную память (Modified + Standby List, ISLC-режим) без тормозов открытой игры."""
         if not is_admin() or not _enable_privilege("SeProfileSingleProcessPrivilege"):
             return {"ok": False, "needsAdmin": True, "freedMb": 0}
         before_cache = _get_standby_cache_mb()
         try:
-            ntdll = ctypes.windll.ntdll
-            c = ctypes.c_int(4)  # MemoryPurgeStandbyList
-            rc = ntdll.NtSetSystemInformation(80, ctypes.byref(c), ctypes.sizeof(c))
-            time.sleep(0.12)
+            ntdll = ctypes.WinDLL("ntdll")
+            ntdll.NtSetSystemInformation.argtypes = [ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong]
+            ntdll.NtSetSystemInformation.restype = ctypes.c_ulong
+            ok_any = False
+            for cmd_val in (3, 4, 5):
+                c = ctypes.c_int(cmd_val)
+                if ntdll.NtSetSystemInformation(80, ctypes.byref(c), ctypes.sizeof(c)) == 0:
+                    ok_any = True
+            time.sleep(0.15)
             after_cache = _get_standby_cache_mb()
-            return {"ok": rc == 0, "freedMb": max(0, before_cache - after_cache), "standbyRamMb": after_cache}
+            return {"ok": ok_any, "freedMb": max(0, before_cache - after_cache), "standbyRamMb": after_cache}
         except Exception as e:
             return {"ok": False, "error": str(e), "freedMb": 0}
 
     @staticmethod
     def clean_ram() -> dict:
-        """Безопасно сбрасывает неиспользуемые рабочие наборы процессов (EmptyWorkingSet) + системный кэш при правах админа."""
+        """Безопасно сбрасывает рабочие наборы процессов, системный файловый кэш, Modified и Standby List (MemReduct-метод)."""
         before_used = psutil.virtual_memory().used
-        kernel32 = ctypes.windll.kernel32
-        psapi = ctypes.windll.psapi
+        before_standby = _get_standby_cache_mb()
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+        psapi.EmptyWorkingSet.restype = wintypes.BOOL
+
         PROCESS_SET_QUOTA = 0x0100
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        PROCESS_VM_READ = 0x0010
+
+        admin_now = is_admin()
+        if admin_now:
+            _enable_privilege("SeDebugPrivilege")
 
         trimmed = 0
         for proc in psutil.process_iter(["pid", "name"]):
             pid = proc.info.get("pid")
             if not pid or pid <= 4:
                 continue
-            h = kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            h = kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, int(pid))
+            if not h:
+                h = kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if h:
                 try:
                     if psapi.EmptyWorkingSet(h):
@@ -301,26 +337,47 @@ class SystemMonitor:
                     kernel32.CloseHandle(h)
 
         standby_purged = False
-        if is_admin() and _enable_privilege("SeProfileSingleProcessPrivilege"):
-            try:
-                ntdll = ctypes.windll.ntdll
-                SystemMemoryListInformation = 80
-                # 2 = MemoryEmptyWorkingSets, 3 = MemoryFlushModifiedList, 4 = MemoryPurgeStandbyList
-                for cmd_val in (2, 3, 4):
-                    c = ctypes.c_int(cmd_val)
-                    ntdll.NtSetSystemInformation(SystemMemoryListInformation, ctypes.byref(c), ctypes.sizeof(c))
-                standby_purged = True
-            except Exception:
-                pass
+        file_cache_purged = False
+        if admin_now:
+            if _enable_privilege("SeIncreaseQuotaPrivilege"):
+                try:
+                    kernel32.SetSystemFileCacheSize.argtypes = [ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD]
+                    kernel32.SetSystemFileCacheSize.restype = wintypes.BOOL
+                    if kernel32.SetSystemFileCacheSize(ctypes.c_size_t(-1), ctypes.c_size_t(-1), 0):
+                        file_cache_purged = True
+                except Exception:
+                    pass
+
+            if _enable_privilege("SeProfileSingleProcessPrivilege"):
+                try:
+                    ntdll = ctypes.WinDLL("ntdll")
+                    ntdll.NtSetSystemInformation.argtypes = [ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong]
+                    ntdll.NtSetSystemInformation.restype = ctypes.c_ulong
+                    # 2=EmptyWorkingSets, 3=FlushModifiedList, 4=PurgeStandbyList, 5=PurgeLowPriorityStandby, 4 ещё раз после Flush
+                    ok_count = 0
+                    for cmd_val in (2, 3, 4, 5, 4):
+                        c = ctypes.c_int(cmd_val)
+                        rc = ntdll.NtSetSystemInformation(80, ctypes.byref(c), ctypes.sizeof(c))
+                        if rc == 0:
+                            ok_count += 1
+                    standby_purged = ok_count > 0
+                except Exception:
+                    pass
 
         time.sleep(0.25)
         after_used = psutil.virtual_memory().used
+        after_standby = _get_standby_cache_mb()
         freed_mb = max(0, round((before_used - after_used) / (1024 * 1024)))
+        standby_freed_mb = max(0, before_standby - after_standby)
         return {
             "ok": True,
+            "isAdmin": admin_now,
             "trimmedProcesses": trimmed,
             "standbyPurged": standby_purged,
+            "fileCachePurged": file_cache_purged,
             "freedMb": freed_mb,
+            "standbyFreedMb": standby_freed_mb,
+            "standbyLeftMb": after_standby,
         }
 
     @staticmethod

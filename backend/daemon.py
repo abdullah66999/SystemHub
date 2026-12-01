@@ -276,8 +276,13 @@ class SystemHubDaemon:
         elif action == "clean_ram":
             def _bg():
                 res = self.monitor.clean_ram()
-                extra = " + Standby кэш" if res.get("standbyPurged") else ""
-                self._send({"type": "toast", "body": f"Память очищена{extra}: освобождено {res.get('freedMb', 0)} МБ"})
+                if res.get("standbyPurged"):
+                    msg = f"ОЗУ −{res.get('freedMb', 0)} МБ · Standby кэш −{res.get('standbyFreedMb', 0)} МБ (процессов: {res.get('trimmedProcesses', 0)})"
+                elif not res.get("isAdmin"):
+                    msg = f"Сброшено: −{res.get('freedMb', 0)} МБ (для чистки Standby кэша {res.get('standbyLeftMb', 0)} МБ включите Режим Админа)"
+                else:
+                    msg = f"Память очищена: освобождено {res.get('freedMb', 0)} МБ"
+                self._send({"type": "toast", "body": msg})
                 self._send({"type": "action_result", "action": action, **res})
                 self._poll_trigger.set()
             threading.Thread(target=_bg, daemon=True).start()
