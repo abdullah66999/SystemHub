@@ -11,6 +11,7 @@ function makeListener(channel) {
 contextBridge.exposeInMainWorld('systemHub', {
   requestAll: () => ipcRenderer.send('daemon:command', { action: 'get_all' }),
   cleanRam: () => ipcRenderer.send('daemon:command', { action: 'clean_ram' }),
+  cleanRamHeavy: (killNames, purgeStandby = true) => ipcRenderer.send('daemon:command', { action: 'clean_ram_heavy', killNames, purgeStandby }),
   purgeStandby: () => ipcRenderer.send('daemon:command', { action: 'purge_standby' }),
   cleanTemp: () => ipcRenderer.send('daemon:command', { action: 'clean_temp' }),
   gameBoost: () => ipcRenderer.send('daemon:command', { action: 'game_boost' }),

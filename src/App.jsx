@@ -487,6 +487,7 @@ export default function App() {
             <OverviewPanel
               metrics={metrics}
               gaming={gaming}
+              processes={processes}
               config={config}
               baseline={baseline}
               isAdmin={isAdmin}
@@ -494,6 +495,10 @@ export default function App() {
               onCleanRam={() => {
                 setBusyAction('clean_ram');
                 window.systemHub?.cleanRam();
+              }}
+              onCleanRamHeavy={(killNames, purgeStandby) => {
+                setBusyAction('clean_ram_heavy');
+                window.systemHub?.cleanRamHeavy?.(killNames, purgeStandby);
               }}
               onPurgeStandby={() => {
                 setBusyAction('purge_standby');

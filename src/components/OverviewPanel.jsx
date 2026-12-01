@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   Cpu,
   MemoryStick,
@@ -12,6 +12,10 @@ import {
   Clock,
   Layers,
   Scale,
+  Monitor,
+  Thermometer,
+  Flame,
+  Check,
 } from 'lucide-react';
 import { MetricRing } from './MetricRing.jsx';
 import { AppleSwitch } from './AppleSwitch.jsx';
@@ -29,14 +33,29 @@ function formatUptime(sec) {
   return `${h} ч ${m} мин`;
 }
 
+function getTempTone(tempC, hotLimit = 85, warnLimit = 75) {
+  if (tempC === null || tempC === undefined) {
+    return { color: 'var(--text-secondary)', badgeBg: 'bg-[var(--glass-subtle)]', label: 'н/д' };
+  }
+  if (tempC >= hotLimit) {
+    return { color: '#FF3B30', badgeBg: 'bg-[#FF3B30]/15 text-[#FF3B30]', label: 'Перегрев!' };
+  }
+  if (tempC >= warnLimit) {
+    return { color: '#FF9500', badgeBg: 'bg-[#FF9500]/15 text-[#FF9500]', label: 'Тёплый' };
+  }
+  return { color: '#34C759', badgeBg: 'bg-[#34C759]/15 text-[#1e9e42] dark:text-[#4ade80]', label: 'Норма' };
+}
+
 export function OverviewPanel({
   metrics,
   gaming,
+  processes,
   config,
   baseline,
   isAdmin,
   busyAction,
   onCleanRam,
+  onCleanRamHeavy,
   onPurgeStandby,
   onCleanTemp,
   onGameBoost,
@@ -49,6 +68,48 @@ export function OverviewPanel({
   const m = metrics || {};
   const g = gaming || {};
   const disks = m.disks || [];
+  const gpu = m.gpu || null;
+
+  const [selectedKill, setSelectedKill] = useState([]);
+  const [heavyWithStandby, setHeavyWithStandby] = useState(true);
+
+  // Топ фоновых пожирателей ОЗУ, которых безопасно закрыть галочками
+  const ramHogs = useMemo(() => {
+    const activeLow = (g.activeGame || '').replace('.exe', '').toLowerCase();
+    return (processes || [])
+      .filter((p) => {
+        if (!p || p.protected || (p.ramMb || 0) < 40) return false;
+        if (activeLow && (p.name || '').toLowerCase().includes(activeLow)) return false;
+        return true;
+      })
+      .slice(0, 6);
+  }, [processes, g.activeGame]);
+
+  const activeKillNames = useMemo(() => {
+    const available = new Set(ramHogs.map((p) => p.name));
+    return selectedKill.filter((n) => available.has(n));
+  }, [selectedKill, ramHogs]);
+
+  const selectedRamMb = useMemo(() => {
+    const chosen = new Set(activeKillNames);
+    return Math.round(ramHogs.reduce((acc, p) => acc + (chosen.has(p.name) ? p.ramMb || 0 : 0), 0));
+  }, [activeKillNames, ramHogs]);
+
+  const toggleKillName = (name) => {
+    setSelectedKill((prev) => (prev.includes(name) ? prev.filter((x) => x !== name) : [...prev, name]));
+  };
+
+  const toggleSelectAllHogs = () => {
+    if (activeKillNames.length === ramHogs.length && ramHogs.length > 0) {
+      setSelectedKill([]);
+    } else {
+      setSelectedKill(ramHogs.map((p) => p.name));
+    }
+  };
+
+  const cpuTone = getTempTone(m.cpuTempC, 85, 75);
+  const gpuTone = getTempTone(gpu?.tempC, 83, 74);
+  const isThrottlingRisk = (m.cpuTempC ?? 0) >= 85 || (gpu?.tempC ?? 0) >= 83;
 
   const diffAvail = baseline && m.ramAvailGb !== undefined ? (m.ramAvailGb - baseline.ramAvailGb).toFixed(2) : null;
   const diffProcs = baseline && m.processCount !== undefined ? m.processCount - baseline.processCount : null;
@@ -79,9 +140,16 @@ export function OverviewPanel({
             <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-secondary)]">
               <Cpu className="w-3.5 h-3.5 text-[#007AFF]" />
               <span>Процессор</span>
-              <GlassTooltip title="Загрузка CPU" text="Общая нагрузка на все ядра процессора и его текущая рабочая частота." compact />
+              <GlassTooltip title="Загрузка и нагрев CPU" text="Общая нагрузка на ядра, текущая частота и температура (свыше 85°C возможен троттлинг)." compact />
             </span>
-            <span className="text-[20px] font-bold tabular-nums">{m.cpuPercent ?? 0}%</span>
+            <div className="flex items-center gap-2">
+              <span className="text-[20px] font-bold tabular-nums">{m.cpuPercent ?? 0}%</span>
+              {m.cpuTempC !== null && m.cpuTempC !== undefined && (
+                <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold tabular-nums ${cpuTone.badgeBg}`}>
+                  {m.cpuTempC}°C
+                </span>
+              )}
+            </div>
             <span className="text-[11.5px] text-[var(--text-secondary)] truncate">
               {m.cpuFreqGhz ? `${m.cpuFreqGhz} ГГц · ` : ''}{m.cpuCores || '—'} ядер
             </span>
@@ -297,6 +365,190 @@ export function OverviewPanel({
               <span className="text-[11px] text-[var(--text-secondary)]">
                 {busyAction === 'restore_point' ? 'Создание…' : isAdmin ? 'Бэкап системы' : 'Нужен Админ'}
               </span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Видеокарта + температуры И Жёсткая зачистка ОЗУ по галочкам */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        {/* Левая карточка: GPU (загрузка, VRAM) и нагрев CPU/GPU */}
+        <div className="liquid-glass rounded-[28px] p-5 flex flex-col justify-between gap-3.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex flex-col gap-1 min-w-0">
+              <div className="inline-flex items-center gap-1.5 text-[15px] font-bold">
+                <Monitor className="w-4 h-4 text-[#007AFF] shrink-0" />
+                <span>Видеокарта и нагрев</span>
+                <GlassTooltip
+                  title="GPU, VRAM и температуры"
+                  text="Загрузка видеочипа, занятая видеопамять (VRAM) и нагрев CPU/GPU в реальном времени. Если температура уходит за 83–85°C — может начинаться троттлинг и падение FPS."
+                />
+              </div>
+              <span className="text-[12px] text-[var(--text-secondary)] truncate">
+                {gpu?.name || 'Определение видеокарты…'}
+              </span>
+            </div>
+            <MetricRing
+              percent={gpu?.loadPct ?? 0}
+              color={(gpu?.loadPct ?? 0) > 90 ? '#FF3B30' : (gpu?.loadPct ?? 0) > 70 ? '#FF9500' : '#007AFF'}
+            />
+          </div>
+
+          {/* Шкала видеопамяти VRAM */}
+          <div className="rounded-2xl bg-[var(--glass-subtle)] px-3.5 py-2.5 flex flex-col gap-1.5">
+            <div className="flex items-center justify-between text-[12px] font-semibold">
+              <span className="text-[var(--text-secondary)]">Видеопамять (VRAM)</span>
+              <span className="tabular-nums">
+                {gpu?.vramTotalMb ? `${gpu.vramUsedMb} / ${gpu.vramTotalMb} МБ (${gpu.vramPercent}%)` : 'н/д'}
+              </span>
+            </div>
+            <div className="w-full h-2 rounded-full bg-[var(--glass-hover)] overflow-hidden">
+              <div
+                className="h-full rounded-full transition-all duration-300"
+                style={{
+                  width: `${Math.min(100, gpu?.vramPercent ?? 0)}%`,
+                  background:
+                    (gpu?.vramPercent ?? 0) > 92
+                      ? '#FF3B30'
+                      : (gpu?.vramPercent ?? 0) > 78
+                      ? '#FF9500'
+                      : '#34C759',
+                }}
+              />
+            </div>
+          </div>
+
+          {/* Температурные бейджи CPU и GPU */}
+          <div className="grid grid-cols-2 gap-2">
+            <div className="rounded-2xl bg-[var(--glass-subtle)] px-3 py-2 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                <Thermometer className="w-3.5 h-3.5" style={{ color: cpuTone.color }} />
+                <span>CPU</span>
+              </span>
+              <span className={`px-2 py-0.5 rounded-full text-[11.5px] font-bold tabular-nums ${cpuTone.badgeBg}`}>
+                {m.cpuTempC != null ? `${m.cpuTempC}°C` : 'н/д'}
+              </span>
+            </div>
+
+            <div className="rounded-2xl bg-[var(--glass-subtle)] px-3 py-2 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                <Thermometer className="w-3.5 h-3.5" style={{ color: gpuTone.color }} />
+                <span>GPU</span>
+              </span>
+              <span className={`px-2 py-0.5 rounded-full text-[11.5px] font-bold tabular-nums ${gpuTone.badgeBg}`}>
+                {gpu?.tempC != null ? `${gpu.tempC}°C` : 'н/д'}
+              </span>
+            </div>
+          </div>
+
+          {isThrottlingRisk && (
+            <div className="rounded-xl bg-[#FF3B30]/12 px-3 py-1.5 text-[11.5px] font-semibold text-[#FF3B30] flex items-center justify-between gap-2">
+              <span>Обнаружен высокий нагрев — возможен троттлинг FPS!</span>
+            </div>
+          )}
+        </div>
+
+        {/* Правая карточка: Жёсткая зачистка ОЗУ по галочкам */}
+        <div className="liquid-glass rounded-[28px] p-5 flex flex-col justify-between gap-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex flex-col gap-0.5 min-w-0">
+              <div className="inline-flex items-center gap-1.5 text-[15px] font-bold">
+                <Flame className="w-4 h-4 text-[#FF9500] shrink-0" />
+                <span>Жёсткая зачистка ОЗУ</span>
+                <GlassTooltip
+                  title="Выгрузка жирного фона по галочкам"
+                  text="Активные программы (браузеры, лаунчеры, мессенджеры) держат свою память пока не закрыты. Отметьте лишние галочками — они закроются, а кэш Standby сбросится следом."
+                />
+              </div>
+              <span className="text-[12px] text-[var(--text-secondary)]">
+                {activeKillNames.length > 0
+                  ? `Выбрано: ${activeKillNames.length} (~${selectedRamMb} МБ)`
+                  : 'Отметьте фоновые программы для реальной разгрузки ОЗУ'}
+              </span>
+            </div>
+
+            {ramHogs.length > 0 && (
+              <button
+                type="button"
+                onClick={toggleSelectAllHogs}
+                className="px-2.5 py-1 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[11.5px] font-semibold ios-spring cursor-pointer shrink-0"
+              >
+                {activeKillNames.length === ramHogs.length ? 'Снять всё' : 'Выбрать топ'}
+              </button>
+            )}
+          </div>
+
+          <div className="rounded-2xl bg-[var(--glass-subtle)] p-1.5 flex flex-col gap-1 max-h-[168px] overflow-y-auto soft-scroll">
+            {ramHogs.length === 0 ? (
+              <div className="px-3 py-5 text-center text-[12px] text-[var(--text-secondary)]">
+                Тяжёлого фона свыше 40 МБ сейчас не найдено
+              </div>
+            ) : (
+              ramHogs.map((proc) => {
+                const checked = activeKillNames.includes(proc.name);
+                return (
+                  <button
+                    key={proc.name}
+                    type="button"
+                    onClick={() => toggleKillName(proc.name)}
+                    className={`w-full px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+                      checked ? 'bg-[#007AFF]/12' : 'hover:bg-[var(--glass-hover)]'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-2 min-w-0">
+                      <span
+                        className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                          checked
+                            ? 'bg-[#007AFF] border-[#007AFF] text-white'
+                            : 'border-[var(--text-secondary)]/40 bg-transparent'
+                        }`}
+                      >
+                        {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                      </span>
+                      <span className="text-[12.5px] font-semibold truncate">{proc.displayName || proc.name}</span>
+                      {proc.count > 1 && (
+                        <span className="text-[10.5px] px-1.5 py-0.2 rounded-full bg-[var(--glass-hover)] text-[var(--text-secondary)] tabular-nums">
+                          ×{proc.count}
+                        </span>
+                      )}
+                    </span>
+                    <span className="text-[12px] font-bold tabular-nums text-[var(--text-secondary)] shrink-0">
+                      {Math.round(proc.ramMb)} МБ
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            <button
+              type="button"
+              onClick={() => setHeavyWithStandby((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] cursor-pointer select-none"
+            >
+              <span
+                className={`w-3.5 h-3.5 rounded flex items-center justify-center border transition-colors ${
+                  heavyWithStandby ? 'bg-[#34C759] border-[#34C759] text-white' : 'border-[var(--text-secondary)]/40'
+                }`}
+              >
+                {heavyWithStandby && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+              </span>
+              <span>+ сброс Standby</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={busyAction === 'clean_ram_heavy' || (activeKillNames.length === 0 && !heavyWithStandby)}
+              onClick={() => onCleanRamHeavy?.(activeKillNames, heavyWithStandby)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#FF9500] hover:bg-[#ff9f1a] text-white text-[12px] font-semibold ios-spring cursor-pointer disabled:opacity-50"
+            >
+              <Flame className={`w-3.5 h-3.5 ${busyAction === 'clean_ram_heavy' ? 'animate-pulse' : ''}`} />
+              {busyAction === 'clean_ram_heavy'
+                ? 'Выгрузка…'
+                : activeKillNames.length > 0
+                ? `Выгрузить (−${selectedRamMb} МБ)`
+                : 'Сбросить кэш'}
             </button>
           </div>
         </div>

@@ -287,6 +287,24 @@ class SystemHubDaemon:
                 self._poll_trigger.set()
             threading.Thread(target=_bg, daemon=True).start()
 
+        elif action == "clean_ram_heavy":
+            kill_names = cmd.get("killNames") or []
+            purge_sb = bool(cmd.get("purgeStandby", True))
+            def _bg():
+                res = self.monitor.clean_ram_heavy(kill_names, purge_standby=purge_sb)
+                parts = []
+                if res.get("killedApps"):
+                    parts.append(f"Выгружено программ: {res['killedApps']}")
+                parts.append(f"ОЗУ −{res.get('freedMb', 0)} МБ")
+                if res.get("standbyPurged"):
+                    parts.append(f"Standby −{res.get('standbyFreedMb', 0)} МБ")
+                elif not res.get("isAdmin") and res.get("standbyLeftMb", 0) > 0:
+                    parts.append(f"для Standby {res['standbyLeftMb']} МБ нужен Админ")
+                self._send({"type": "toast", "body": " · ".join(parts)})
+                self._send({"type": "action_result", "action": action, **res})
+                self._poll_trigger.set()
+            threading.Thread(target=_bg, daemon=True).start()
+
         elif action == "purge_standby":
             def _bg():
                 res = self.monitor.purge_standby_list()

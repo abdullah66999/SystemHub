@@ -5,8 +5,11 @@
 
 import ctypes
 from ctypes import wintypes
+import json
 import os
 import shutil
+import subprocess
+import threading
 import time
 import psutil
 
@@ -134,11 +137,272 @@ def _get_standby_cache_mb() -> int:
     return 0
 
 
+class _NvmlUtilization(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+
+class _PdhCounterValueDbl(ctypes.Structure):
+    _fields_ = [("CStatus", wintypes.DWORD), ("doubleValue", ctypes.c_double)]
+
+
+class _PdhCounterItemW(ctypes.Structure):
+    _fields_ = [("szName", wintypes.LPWSTR), ("FmtValue", _PdhCounterValueDbl)]
+
+
+class _HardwareSensors:
+    """Асинхронный сборщик температур CPU/GPU и загрузки видеокарты/VRAM без тормозов основного потока."""
+
+    PDH_FMT_DOUBLE = 0x00000200
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cpu_temp_c = None
+        self._gpu = None
+        self._pdh = None
+        self._pdh_query = None
+        self._temp_counter = None
+        self._gpu_mem_counter = None
+        self._gpu_eng_counter = None
+        self._nvml = None
+        self._nvml_handle = None
+        self._nvml_name = None
+        self._wmi_gpu_name = None
+        self._wmi_vram_total_mb = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="HardwareSensors", daemon=True)
+        self._thread.start()
+
+    def _init_nvml(self):
+        for dll_path in (
+            os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvml.dll"),
+            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll",
+        ):
+            if not os.path.exists(dll_path):
+                continue
+            try:
+                nvml = ctypes.CDLL(dll_path)
+                nvml.nvmlInit_v2.restype = ctypes.c_int
+                nvml.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+                nvml.nvmlDeviceGetHandleByIndex_v2.restype = ctypes.c_int
+                nvml.nvmlDeviceGetName.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]
+                nvml.nvmlDeviceGetName.restype = ctypes.c_int
+                nvml.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlUtilization)]
+                nvml.nvmlDeviceGetUtilizationRates.restype = ctypes.c_int
+                nvml.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
+                nvml.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
+                nvml.nvmlDeviceGetTemperature.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)]
+                nvml.nvmlDeviceGetTemperature.restype = ctypes.c_int
+                if nvml.nvmlInit_v2() == 0:
+                    handle = ctypes.c_void_p()
+                    if nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) == 0 and handle:
+                        buf = ctypes.create_string_buffer(96)
+                        name = "NVIDIA GPU"
+                        if nvml.nvmlDeviceGetName(handle, buf, 96) == 0:
+                            name = buf.value.decode("utf-8", errors="ignore").strip() or name
+                        self._nvml = nvml
+                        self._nvml_handle = handle
+                        self._nvml_name = name
+                        return
+            except Exception:
+                continue
+
+    def _init_wmi_gpu_fallback(self):
+        if self._wmi_gpu_name is not None:
+            return
+        try:
+            res = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-CimInstance Win32_VideoController | Select-Object Name, AdapterRAM | ConvertTo-Json -Compress",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                creationflags=0x08000000,
+            )
+            raw = (res.stdout or "").strip()
+            if raw:
+                items = json.loads(raw)
+                if isinstance(items, dict):
+                    items = [items]
+                best = max(items, key=lambda x: int(x.get("AdapterRAM") or 0), default={})
+                self._wmi_gpu_name = str(best.get("Name") or "")
+                ram_bytes = int(best.get("AdapterRAM") or 0)
+                if ram_bytes > 0:
+                    self._wmi_vram_total_mb = round(ram_bytes / (1024 * 1024))
+                return
+        except Exception:
+            pass
+        self._wmi_gpu_name = ""
+
+    def _init_pdh(self):
+        try:
+            pdh = ctypes.WinDLL("pdh.dll", use_last_error=True)
+            pdh.PdhOpenQueryW.argtypes = [wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(wintypes.HANDLE)]
+            pdh.PdhOpenQueryW.restype = ctypes.c_ulong
+            pdh.PdhAddEnglishCounterW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.LPCWSTR,
+                ctypes.c_size_t,
+                ctypes.POINTER(wintypes.HANDLE),
+            ]
+            pdh.PdhAddEnglishCounterW.restype = ctypes.c_ulong
+            pdh.PdhCollectQueryData.argtypes = [wintypes.HANDLE]
+            pdh.PdhCollectQueryData.restype = ctypes.c_ulong
+            pdh.PdhGetFormattedCounterArrayW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.c_void_p,
+            ]
+            pdh.PdhGetFormattedCounterArrayW.restype = ctypes.c_ulong
+
+            q = wintypes.HANDLE()
+            if pdh.PdhOpenQueryW(None, 0, ctypes.byref(q)) != 0:
+                return
+            self._pdh = pdh
+            self._pdh_query = q
+
+            tc = wintypes.HANDLE()
+            if pdh.PdhAddEnglishCounterW(q, r"\Thermal Zone Information(*)\Temperature", 0, ctypes.byref(tc)) == 0:
+                self._temp_counter = tc
+
+            if not self._nvml:
+                mc = wintypes.HANDLE()
+                ec = wintypes.HANDLE()
+                if pdh.PdhAddEnglishCounterW(q, r"\GPU Adapter Memory(*)\Dedicated Usage", 0, ctypes.byref(mc)) == 0:
+                    self._gpu_mem_counter = mc
+                if pdh.PdhAddEnglishCounterW(q, r"\GPU Engine(*engtype_3D)\Utilization Percentage", 0, ctypes.byref(ec)) == 0:
+                    self._gpu_eng_counter = ec
+        except Exception:
+            self._pdh = None
+
+    def _read_pdh_array(self, counter_handle) -> list:
+        if not self._pdh or not counter_handle:
+            return []
+        buf_size = wintypes.DWORD(0)
+        item_count = wintypes.DWORD(0)
+        self._pdh.PdhGetFormattedCounterArrayW(
+            counter_handle, self.PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(item_count), None
+        )
+        if buf_size.value == 0:
+            return []
+        buf = (ctypes.c_byte * buf_size.value)()
+        rc = self._pdh.PdhGetFormattedCounterArrayW(
+            counter_handle, self.PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(item_count), buf
+        )
+        if rc != 0:
+            return []
+        arr = ctypes.cast(buf, ctypes.POINTER(_PdhCounterItemW))
+        return [
+            (arr[i].szName or "", arr[i].FmtValue.doubleValue)
+            for i in range(item_count.value)
+            if arr[i].FmtValue.CStatus in (0, 1)
+        ]
+
+    def _sample_once(self):
+        if self._nvml is None:
+            self._init_nvml()
+        if self._pdh is None:
+            self._init_pdh()
+
+        cpu_temp_c = None
+        gpu_info = None
+
+        if self._pdh and self._pdh_query:
+            try:
+                self._pdh.PdhCollectQueryData(self._pdh_query)
+                if self._temp_counter:
+                    temps = []
+                    for _, val in self._read_pdh_array(self._temp_counter):
+                        c = val - 273.15 if val > 150.0 else val
+                        if 15.0 <= c <= 120.0:
+                            temps.append(c)
+                    if temps:
+                        cpu_temp_c = round(max(temps))
+            except Exception:
+                pass
+
+        if self._nvml and self._nvml_handle:
+            try:
+                u = _NvmlUtilization()
+                m = _NvmlMemory()
+                t = ctypes.c_uint(0)
+                load_pct = None
+                if self._nvml.nvmlDeviceGetUtilizationRates(self._nvml_handle, ctypes.byref(u)) == 0:
+                    load_pct = int(u.gpu)
+                vram_used_mb = 0
+                vram_total_mb = 0
+                if self._nvml.nvmlDeviceGetMemoryInfo(self._nvml_handle, ctypes.byref(m)) == 0 and m.total > 0:
+                    vram_used_mb = round(m.used / (1024 * 1024))
+                    vram_total_mb = round(m.total / (1024 * 1024))
+                gpu_temp_c = None
+                if self._nvml.nvmlDeviceGetTemperature(self._nvml_handle, 0, ctypes.byref(t)) == 0 and 10 <= t.value <= 120:
+                    gpu_temp_c = int(t.value)
+                gpu_info = {
+                    "name": self._nvml_name or "NVIDIA GPU",
+                    "loadPct": load_pct if load_pct is not None else 0,
+                    "vramUsedMb": vram_used_mb,
+                    "vramTotalMb": vram_total_mb,
+                    "vramPercent": round((vram_used_mb / vram_total_mb) * 100, 1) if vram_total_mb else 0,
+                    "tempC": gpu_temp_c,
+                }
+            except Exception:
+                pass
+        else:
+            # Фолбэк для AMD / Intel GPU через PDH + WMI
+            self._init_wmi_gpu_fallback()
+            if self._wmi_gpu_name or self._gpu_mem_counter or self._gpu_eng_counter:
+                ded_mb = 0
+                if self._gpu_mem_counter:
+                    vals = [v for _, v in self._read_pdh_array(self._gpu_mem_counter) if v > 0]
+                    if vals:
+                        ded_mb = round(max(vals) / (1024 * 1024))
+                load_pct = 0
+                if self._gpu_eng_counter:
+                    eng_vals = [v for _, v in self._read_pdh_array(self._gpu_eng_counter) if v >= 0]
+                    if eng_vals:
+                        load_pct = min(100, round(sum(eng_vals)))
+                total_mb = self._wmi_vram_total_mb
+                gpu_info = {
+                    "name": self._wmi_gpu_name or "Видеокарта",
+                    "loadPct": load_pct,
+                    "vramUsedMb": ded_mb,
+                    "vramTotalMb": total_mb,
+                    "vramPercent": round((ded_mb / total_mb) * 100, 1) if total_mb else 0,
+                    "tempC": None,
+                }
+
+        with self._lock:
+            self._cpu_temp_c = cpu_temp_c
+            self._gpu = gpu_info
+
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                self._sample_once()
+            except Exception:
+                pass
+            self._stop.wait(timeout=2.5)
+
+    def snapshot(self) -> tuple:
+        with self._lock:
+            return self._cpu_temp_c, self._gpu
+
+
 class SystemMonitor:
     def __init__(self):
         self._last_net = psutil.net_io_counters()
         self._last_disk = psutil.disk_io_counters()
         self._last_ts = time.monotonic()
+        self._sensors = _HardwareSensors()
         # Первый холостой вызов для инициализации счётчиков CPU
         psutil.cpu_percent(interval=None)
 
@@ -189,9 +453,12 @@ class SystemMonitor:
         except Exception:
             pass
 
+        cpu_temp_c, gpu_info = self._sensors.snapshot()
+
         return {
             "isAdmin": is_admin(),
             "cpuPercent": cpu_pct,
+            "cpuTempC": cpu_temp_c,
             "cpuFreqGhz": round(freq.current / 1000, 2) if freq and freq.current else None,
             "cpuCores": psutil.cpu_count(logical=False) or psutil.cpu_count(),
             "cpuThreads": psutil.cpu_count(logical=True),
@@ -200,6 +467,7 @@ class SystemMonitor:
             "ramTotalGb": round(mem.total / (1024 ** 3), 1),
             "ramAvailGb": round(mem.available / (1024 ** 3), 2),
             "standbyRamMb": _get_standby_cache_mb(),
+            "gpu": gpu_info,
             "netDownMbps": max(0.0, rx_mbps),
             "netUpMbps": max(0.0, tx_mbps),
             "diskReadMbs": max(0.0, disk_read_mbs),
@@ -299,7 +567,7 @@ class SystemMonitor:
             return {"ok": False, "error": str(e), "freedMb": 0}
 
     @staticmethod
-    def clean_ram() -> dict:
+    def clean_ram(purge_standby: bool = True) -> dict:
         """Безопасно сбрасывает рабочие наборы процессов, системный файловый кэш, Modified и Standby List (MemReduct-метод)."""
         before_used = psutil.virtual_memory().used
         before_standby = _get_standby_cache_mb()
@@ -338,7 +606,7 @@ class SystemMonitor:
 
         standby_purged = False
         file_cache_purged = False
-        if admin_now:
+        if admin_now and purge_standby:
             if _enable_privilege("SeIncreaseQuotaPrivilege"):
                 try:
                     kernel32.SetSystemFileCacheSize.argtypes = [ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD]
@@ -376,6 +644,53 @@ class SystemMonitor:
             "standbyPurged": standby_purged,
             "fileCachePurged": file_cache_purged,
             "freedMb": freed_mb,
+            "standbyFreedMb": standby_freed_mb,
+            "standbyLeftMb": after_standby,
+        }
+
+    @staticmethod
+    def clean_ram_heavy(kill_names: list, purge_standby: bool = True) -> dict:
+        """Жёсткая зачистка ОЗУ: закрывает выбранный тяжёлый фон + сбрасывает рабочие наборы и Standby."""
+        before_used = psutil.virtual_memory().used
+        before_standby = _get_standby_cache_mb()
+
+        killed_apps = 0
+        killed_procs = 0
+        killed_ram_mb = 0.0
+        denied_apps = []
+        seen = set()
+
+        for raw_name in kill_names or []:
+            name = (raw_name or "").strip()
+            low = name.lower()
+            if not low or low in seen or low in PROTECTED_PROCESSES:
+                continue
+            seen.add(low)
+            res = SystemMonitor.kill_process_group(name)
+            if res.get("ok"):
+                killed_apps += 1
+                killed_procs += int(res.get("killed", 0))
+                killed_ram_mb += float(res.get("freedMb", 0))
+            elif res.get("needsAdmin"):
+                denied_apps.append(name)
+
+        if killed_apps > 0:
+            time.sleep(0.3)
+
+        trim_res = SystemMonitor.clean_ram(purge_standby=bool(purge_standby))
+
+        after_used = psutil.virtual_memory().used
+        after_standby = _get_standby_cache_mb()
+        total_freed_mb = max(0, round((before_used - after_used) / (1024 * 1024)))
+        standby_freed_mb = max(0, before_standby - after_standby)
+
+        return {
+            **trim_res,
+            "killedApps": killed_apps,
+            "killedProcesses": killed_procs,
+            "killedRamMb": round(killed_ram_mb, 1),
+            "deniedApps": denied_apps,
+            "freedMb": total_freed_mb,
             "standbyFreedMb": standby_freed_mb,
             "standbyLeftMb": after_standby,
         }
