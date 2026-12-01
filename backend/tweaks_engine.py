@@ -10,6 +10,7 @@
 import json
 import os
 import subprocess
+import time
 import winreg
 
 HIVES = {
@@ -117,8 +118,65 @@ TWEAKS_CATALOG = [
         ],
     },
     {
-        "id": "disable_net_throttling",
+        "id": "disable_power_throttling",
         "category": "gaming",
+        "title": "Отключить троттлинг питания ядер (Power Throttling)",
+        "risk": "moderate",
+        "requiresAdmin": True,
+        "tip": "Запрещает Windows переводить потоки активных программ в энергосберегающий режим (актуально для стабильного 1% Low FPS).",
+        "steps": [
+            {"type": "reg", "hive": "HKLM", "path": r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "name": "PowerThrottlingOff", "valType": "dword", "on": 1, "off": 0},
+        ],
+    },
+    # === СЕТЬ И ПИНГ ===
+    {
+        "id": "cs2_udp_qos",
+        "category": "network",
+        "title": "Приоритет игровых UDP-пакетов (QoS DSCP 46)",
+        "risk": "safe",
+        "requiresAdmin": True,
+        "tip": "Ставит высший приоритет (DSCP 46 / WMM) UDP-трафику CS2, Valorant, Dota 2, Apex, PUBG, Deadlock и Discord поверх браузера и загрузок. Устанавливает также Do not use NLA = 1.",
+        "steps": [
+            {"type": "reg", "hive": "HKLM", "path": r"SYSTEM\CurrentControlSet\Services\Tcpip\QoS", "name": "Do not use NLA", "valType": "sz", "on": "1", "off": None},
+            {"type": "qos_gaming", "apps": ["cs2.exe", "valorant-win64-shipping.exe", "dota2.exe", "r5apex.exe", "tslgame.exe", "deadlock.exe", "discord.exe"]},
+        ],
+    },
+    {
+        "id": "tcp_nodelay_nagle",
+        "category": "network",
+        "title": "Отключить алгоритм Нейгла (TCPNoDelay + AckFrequency = 1)",
+        "risk": "safe",
+        "requiresAdmin": True,
+        "tip": "Запрещает Windows копить мелкие сетевые пакеты перед отправкой и ускоряет подтверждения ACK на активных сетевых интерфейсах.",
+        "steps": [
+            {"type": "nic_nagle"},
+        ],
+    },
+    {
+        "id": "nic_low_latency",
+        "category": "network",
+        "title": "Анти-сон и низкая задержка адаптера (Wi-Fi / LAN)",
+        "risk": "safe",
+        "requiresAdmin": True,
+        "tip": "Отключает перевод сетевой карты / USB Wi-Fi в режим энергосбережения (PnPCapabilities = 24), Green Ethernet, EEE и пробуждение по шаблонам.",
+        "steps": [
+            {"type": "nic_power"},
+        ],
+    },
+    {
+        "id": "disable_nic_rsc",
+        "category": "network",
+        "title": "Отключить склейку пакетов RSC на адаптере",
+        "risk": "moderate",
+        "requiresAdmin": True,
+        "tip": "Убирает программную склейку входящих пакетов (Receive Segment Coalescing) на активном Wi-Fi/LAN адаптере — снижает микро-скачки джиттера в шутерах.",
+        "steps": [
+            {"type": "nic_rsc"},
+        ],
+    },
+    {
+        "id": "disable_net_throttling",
+        "category": "network",
         "title": "Отключить сетевой троттлинг Windows",
         "risk": "safe",
         "requiresAdmin": True,
@@ -128,14 +186,14 @@ TWEAKS_CATALOG = [
         ],
     },
     {
-        "id": "disable_power_throttling",
-        "category": "gaming",
-        "title": "Отключить троттлинг питания ядер (Power Throttling)",
-        "risk": "moderate",
+        "id": "tcp_no_heuristics",
+        "category": "network",
+        "title": "Выключить TCP Heuristics и ECN (без потери скорости)",
+        "risk": "safe",
         "requiresAdmin": True,
-        "tip": "Запрещает Windows переводить потоки активных программ в энергосберегающий режим (актуально для стабильного 1% Low FPS).",
+        "tip": "Фиксирует RSS, отключает эвристику окна TCP и ECN-маркировку, из-за которой некоторые провайдерские роутеры роняют или тормозят пакеты (Autotuning остаётся normal).",
         "steps": [
-            {"type": "reg", "hive": "HKLM", "path": r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "name": "PowerThrottlingOff", "valType": "dword", "on": 1, "off": 0},
+            {"type": "netsh_tcp"},
         ],
     },
     # === ПРИВАТНОСТЬ И ТЕЛЕМЕТРИЯ (из winutil) ===
@@ -294,9 +352,131 @@ TWEAKS_CATALOG = [
 
 
 class TweaksEngine:
+    TCP_IFACES_PATH = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces"
+    NIC_CLASS_PATH = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}"
+    QOS_POLICY_PATH = r"SOFTWARE\Policies\Microsoft\Windows\QoS"
+    NIC_ADV_DISABLE_KEYS = (
+        "*EEE",
+        "GreenEthernet",
+        "EEE",
+        "*InterruptModeration",
+        "*FlowControl",
+        "PowerSavingMode",
+        "PingPatternEnable",
+        "*WakeOnPattern",
+        "*WakeOnMagicPacket",
+    )
+
     def __init__(self, data_dir: str):
         self._backup_path = os.path.join(data_dir, "tweaks-backup.json")
         self._backups = self._load_backups()
+        self._net_flags_cache = {"rscDisabled": False, "tcpTuned": False}
+        self._net_flags_ts = 0.0
+
+    @staticmethod
+    def _run_ps(script: str, timeout: int = 10):
+        full = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " + script
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", full],
+            capture_output=True,
+            encoding="utf-8",
+            errors="ignore",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=timeout,
+        )
+        out = (res.stdout or "").strip()
+        err = (res.stderr or "").strip()
+        if res.returncode != 0:
+            low = (err + " " + out).lower()
+            if any(w in low for w in ("access", "permission", "denied", "privilege", "отказано", "администратор", "administrator")):
+                raise PermissionError(err or out or "Требуются права администратора")
+            raise RuntimeError(err or out or f"PowerShell error ({res.returncode})")
+        return out
+
+    def _list_active_tcp_guids(self) -> list:
+        guids = []
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, self.TCP_IFACES_PATH, 0, winreg.KEY_READ) as k:
+                i = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(k, i)
+                        i += 1
+                    except OSError:
+                        break
+                    with winreg.OpenKey(k, sub, 0, winreg.KEY_READ) as sk:
+                        active_ip = False
+                        for val_name in ("DhcpIPAddress", "IPAddress"):
+                            try:
+                                v, _ = winreg.QueryValueEx(sk, val_name)
+                                if isinstance(v, list):
+                                    if any(x and x != "0.0.0.0" for x in v):
+                                        active_ip = True
+                                elif v and str(v).strip() not in ("", "0.0.0.0"):
+                                    active_ip = True
+                            except Exception:
+                                pass
+                        if active_ip:
+                            guids.append(sub)
+        except Exception:
+            pass
+        return guids
+
+    def _find_active_nic_subkeys(self) -> list:
+        active_set = {g.upper() for g in self._list_active_tcp_guids()}
+        matches = []
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, self.NIC_CLASS_PATH, 0, winreg.KEY_READ) as k:
+                i = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(k, i)
+                        i += 1
+                    except OSError:
+                        break
+                    if not sub.isdigit():
+                        continue
+                    try:
+                        with winreg.OpenKey(k, sub, 0, winreg.KEY_READ) as sk:
+                            cid, _ = winreg.QueryValueEx(sk, "NetCfgInstanceId")
+                            if cid and cid.upper() in active_set:
+                                matches.append({"subkey": f"{self.NIC_CLASS_PATH}\\{sub}", "guid": cid})
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return matches
+
+    def _refresh_net_flags_cache(self, force: bool = False):
+        now = time.monotonic()
+        if not force and (now - self._net_flags_ts) < 25.0:
+            return
+        rsc_disabled = False
+        tcp_tuned = False
+        try:
+            out = self._run_ps(
+                "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 InterfaceIndex; "
+                "if ($r) { $ad = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; "
+                "$rsc = Get-NetAdapterRsc -Name $ad.Name -ErrorAction SilentlyContinue; "
+                "if ($rsc -and -not $rsc.IPv4Enabled) { 'RSC_OFF' } }",
+                timeout=6,
+            )
+            rsc_disabled = "RSC_OFF" in out
+        except Exception:
+            pass
+        try:
+            h_res = subprocess.run(["netsh", "int", "tcp", "show", "heuristics"], capture_output=True, encoding="utf-8", errors="ignore", creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+            g_res = subprocess.run(["netsh", "int", "tcp", "show", "global"], capture_output=True, encoding="utf-8", errors="ignore", creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+            h_txt = (h_res.stdout or "").lower()
+            g_txt = (g_res.stdout or "").lower()
+            h_off = "window scaling heuristics" in h_txt and ("disabled" in h_txt.split("window scaling heuristics")[1].splitlines()[0])
+            ecn_off = "ecn capability" in g_txt and ("disabled" in g_txt.split("ecn capability")[1].splitlines()[0])
+            rss_on = "receive-side scaling state" in g_txt and ("enabled" in g_txt.split("receive-side scaling state")[1].splitlines()[0])
+            tcp_tuned = bool(h_off and ecn_off and rss_on)
+        except Exception:
+            pass
+        self._net_flags_cache = {"rscDisabled": rsc_disabled, "tcpTuned": tcp_tuned}
+        self._net_flags_ts = now
 
     def _load_backups(self) -> dict:
         if os.path.exists(self._backup_path):
@@ -414,12 +594,177 @@ class TweaksEngine:
             target = s0["on"]
             if target == "" and s0["name"] == "":
                 return exists
-            return exists and str(val) == str(target)
+            reg_ok = exists and str(val) == str(target)
+            if not reg_ok:
+                return False
+            if len(steps) > 1 and steps[1]["type"] == "qos_gaming":
+                ex_q, _, _ = self._read_reg("HKLM", rf"{self.QOS_POLICY_PATH}\SystemHub-UDP-cs2.exe", "DSCP Value")
+                return ex_q
+            return True
         if s0["type"] == "service":
             return self._read_service_start(s0["name"]) == s0["on"]
         if s0["type"] == "power":
             return s0["guid_high"] in self._get_active_power_guid()
+        if s0["type"] == "nic_nagle":
+            guids = self._list_active_tcp_guids()
+            if not guids:
+                return False
+            for g in guids:
+                ex1, v1, _ = self._read_reg("HKLM", rf"{self.TCP_IFACES_PATH}\{g}", "TCPNoDelay")
+                ex2, v2, _ = self._read_reg("HKLM", rf"{self.TCP_IFACES_PATH}\{g}", "TcpAckFrequency")
+                if not (ex1 and int(v1) == 1 and ex2 and int(v2) == 1):
+                    return False
+            return True
+        if s0["type"] == "nic_power":
+            subs = self._find_active_nic_subkeys()
+            if not subs:
+                return False
+            for s in subs:
+                ex, val, _ = self._read_reg("HKLM", s["subkey"], "PnPCapabilities")
+                if not (ex and int(val) == 24):
+                    return False
+            return True
+        if s0["type"] == "nic_rsc":
+            self._refresh_net_flags_cache()
+            return self._net_flags_cache.get("rscDisabled", False)
+        if s0["type"] == "netsh_tcp":
+            self._refresh_net_flags_cache()
+            return self._net_flags_cache.get("tcpTuned", False)
         return False
+
+    def _snapshot_step(self, st: dict) -> dict:
+        t = st["type"]
+        if t == "reg":
+            ex, val, _ = self._read_reg(st["hive"], st["path"], st["name"])
+            return {"type": "reg", "hive": st["hive"], "path": st["path"], "name": st["name"], "valType": st["valType"], "existed": ex, "value": val}
+        if t == "service":
+            return {"type": "service", "name": st["name"], "mode": self._read_service_start(st["name"])}
+        if t == "power":
+            return {"type": "power", "guid": st["guid_balanced"]}
+        if t == "nic_nagle":
+            ifaces = []
+            for g in self._list_active_tcp_guids():
+                path = rf"{self.TCP_IFACES_PATH}\{g}"
+                ex1, v1, _ = self._read_reg("HKLM", path, "TCPNoDelay")
+                ex2, v2, _ = self._read_reg("HKLM", path, "TcpAckFrequency")
+                ifaces.append({"guid": g, "ndExisted": ex1, "ndVal": v1, "ackExisted": ex2, "ackVal": v2})
+            return {"type": "nic_nagle", "ifaces": ifaces}
+        if t == "qos_gaming":
+            return {"type": "qos_gaming", "apps": st["apps"]}
+        if t == "nic_power":
+            subs = []
+            for s in self._find_active_nic_subkeys():
+                ex, val, _ = self._read_reg("HKLM", s["subkey"], "PnPCapabilities")
+                subs.append({"subkey": s["subkey"], "existed": ex, "value": val})
+            return {"type": "nic_power", "subs": subs}
+        if t == "nic_rsc":
+            return {"type": "nic_rsc"}
+        if t == "netsh_tcp":
+            self._refresh_net_flags_cache(force=True)
+            return {"type": "netsh_tcp", "wasTuned": self._net_flags_cache.get("tcpTuned", False)}
+        return {"type": t}
+
+    def _apply_step(self, st: dict, enable: bool):
+        t = st["type"]
+        if t == "reg":
+            val = st["on"] if enable else st["off"]
+            self._write_reg(st["hive"], st["path"], st["name"], st["valType"], val)
+        elif t == "service":
+            self._set_service_start(st["name"], st["on"] if enable else st["off"])
+        elif t == "power":
+            if enable:
+                subprocess.run(["powercfg", "-duplicatescheme", st["guid_high"]], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+                subprocess.run(["powercfg", "/setactive", st["guid_high"]], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+            else:
+                subprocess.run(["powercfg", "/setactive", st["guid_balanced"]], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+        elif t == "nic_nagle":
+            for g in self._list_active_tcp_guids():
+                path = rf"{self.TCP_IFACES_PATH}\{g}"
+                v = 1 if enable else None
+                self._write_reg("HKLM", path, "TCPNoDelay", "dword", v)
+                self._write_reg("HKLM", path, "TcpAckFrequency", "dword", v)
+        elif t == "qos_gaming":
+            apps_lit = ",".join(f"'{a}'" for a in st["apps"])
+            if enable:
+                ps = (
+                    "Remove-NetQosPolicy -Name 'SystemHub-UDP-*' -Confirm:$false -ErrorAction SilentlyContinue; "
+                    f"foreach ($a in @({apps_lit})) {{ "
+                    "New-NetQosPolicy -Name ('SystemHub-UDP-' + $a) -AppPathNameMatchCondition $a -IPProtocolMatchCondition UDP -DSCPAction 46 -ErrorAction Stop | Out-Null }"
+                )
+            else:
+                ps = "Remove-NetQosPolicy -Name 'SystemHub-UDP-*' -Confirm:$false -ErrorAction SilentlyContinue"
+            self._run_ps(ps, timeout=12)
+        elif t == "nic_power":
+            for s in self._find_active_nic_subkeys():
+                self._write_reg("HKLM", s["subkey"], "PnPCapabilities", "dword", 24 if enable else 0)
+            kw_list = ",".join(f"'{k}'" for k in self.NIC_ADV_DISABLE_KEYS)
+            if enable:
+                ps = (
+                    "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 InterfaceIndex; "
+                    "if ($r) { $ad = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; "
+                    "if ($ad) { Disable-NetAdapterPowerManagement -Name $ad.Name -ErrorAction SilentlyContinue; "
+                    f"foreach ($kw in @({kw_list})) {{ "
+                    "$p = Get-NetAdapterAdvancedProperty -Name $ad.Name -RegistryKeyword $kw -ErrorAction SilentlyContinue; "
+                    "if ($p) { Set-NetAdapterAdvancedProperty -Name $ad.Name -RegistryKeyword $kw -RegistryValue 0 -ErrorAction SilentlyContinue } } } }"
+                )
+            else:
+                ps = (
+                    "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 InterfaceIndex; "
+                    "if ($r) { $ad = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; "
+                    "if ($ad) { Enable-NetAdapterPowerManagement -Name $ad.Name -ErrorAction SilentlyContinue; "
+                    "Set-NetAdapterAdvancedProperty -Name $ad.Name -RegistryKeyword '*InterruptModeration' -RegistryValue 1 -ErrorAction SilentlyContinue } }"
+                )
+            self._run_ps(ps, timeout=10)
+        elif t == "nic_rsc":
+            verb = "Disable-NetAdapterRsc" if enable else "Enable-NetAdapterRsc"
+            ps = (
+                "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 InterfaceIndex; "
+                f"if ($r) {{ $ad = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; if ($ad) {{ {verb} -Name $ad.Name -ErrorAction Stop }} }}"
+            )
+            self._run_ps(ps, timeout=10)
+            self._refresh_net_flags_cache(force=True)
+        elif t == "netsh_tcp":
+            if enable:
+                cmds = [
+                    ["netsh", "int", "tcp", "set", "heuristics", "disabled"],
+                    ["netsh", "int", "tcp", "set", "global", "ecncapability=disabled", "rss=enabled"],
+                ]
+            else:
+                cmds = [
+                    ["netsh", "int", "tcp", "set", "heuristics", "enabled"],
+                ]
+            for c in cmds:
+                r = subprocess.run(c, capture_output=True, encoding="utf-8", errors="ignore", creationflags=subprocess.CREATE_NO_WINDOW, timeout=6)
+                if r.returncode != 0:
+                    err = (r.stderr or r.stdout or "").lower()
+                    if "elevation" in err or "access" in err or "администратор" in err or "отказано" in err:
+                        raise PermissionError(r.stderr or r.stdout or "Требуются права администратора")
+            self._refresh_net_flags_cache(force=True)
+
+    def _revert_step(self, b: dict):
+        t = b["type"]
+        if t == "reg":
+            self._write_reg(b["hive"], b["path"], b["name"], b["valType"], b["value"] if b["existed"] else None)
+        elif t == "service":
+            self._set_service_start(b["name"], b["mode"])
+        elif t == "power":
+            subprocess.run(["powercfg", "/setactive", b["guid"]], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+        elif t == "nic_nagle":
+            for inf in b.get("ifaces", []):
+                path = rf"{self.TCP_IFACES_PATH}\{inf['guid']}"
+                self._write_reg("HKLM", path, "TCPNoDelay", "dword", inf["ndVal"] if inf["ndExisted"] else None)
+                self._write_reg("HKLM", path, "TcpAckFrequency", "dword", inf["ackVal"] if inf["ackExisted"] else None)
+        elif t == "qos_gaming":
+            self._apply_step(b, False)
+        elif t == "nic_power":
+            for s in b.get("subs", []):
+                self._write_reg("HKLM", s["subkey"], "PnPCapabilities", "dword", s["value"] if s["existed"] else None)
+            self._apply_step({"type": "nic_power"}, False)
+        elif t == "nic_rsc":
+            self._apply_step({"type": "nic_rsc"}, False)
+        elif t == "netsh_tcp":
+            if not b.get("wasTuned", False):
+                self._apply_step({"type": "netsh_tcp"}, False)
 
     def list_tweaks(self) -> list:
         out = []
@@ -441,47 +786,24 @@ class TweaksEngine:
         if not tweak:
             return {"ok": False, "error": "Твик не найден"}
 
-        # Перед первым изменением сохраняем точный бэкап оригинальных значений
+        snap = None
         if enable and tweak_id not in self._backups:
-            snap = []
-            for st in tweak["steps"]:
-                if st["type"] == "reg":
-                    ex, val, _ = self._read_reg(st["hive"], st["path"], st["name"])
-                    snap.append({"type": "reg", "hive": st["hive"], "path": st["path"], "name": st["name"], "valType": st["valType"], "existed": ex, "value": val})
-                elif st["type"] == "service":
-                    snap.append({"type": "service", "name": st["name"], "mode": self._read_service_start(st["name"])})
-                elif st["type"] == "power":
-                    snap.append({"type": "power", "guid": st["guid_balanced"]})
-            self._backups[tweak_id] = snap
-            self._save_backups()
+            snap = [self._snapshot_step(st) for st in tweak["steps"]]
 
         try:
             if not enable and tweak_id in self._backups:
-                # Откатываем точно к оригинальным сохранённым значениям
                 for b in self._backups[tweak_id]:
-                    if b["type"] == "reg":
-                        self._write_reg(b["hive"], b["path"], b["name"], b["valType"], b["value"] if b["existed"] else None)
-                    elif b["type"] == "service":
-                        self._set_service_start(b["name"], b["mode"])
-                    elif b["type"] == "power":
-                        subprocess.run(["powercfg", "/setactive", b["guid"]], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+                    self._revert_step(b)
                 del self._backups[tweak_id]
                 self._save_backups()
                 return {"ok": True, "reverted": True}
 
             for st in tweak["steps"]:
-                if st["type"] == "reg":
-                    val = st["on"] if enable else st["off"]
-                    self._write_reg(st["hive"], st["path"], st["name"], st["valType"], val)
-                elif st["type"] == "service":
-                    self._set_service_start(st["name"], st["on"] if enable else st["off"])
-                elif st["type"] == "power":
-                    if enable:
-                        subprocess.run(["powercfg", "-duplicatescheme", st["guid_high"]], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
-                        subprocess.run(["powercfg", "/setactive", st["guid_high"]], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
-                    else:
-                        subprocess.run(["powercfg", "/setactive", st["guid_balanced"]], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+                self._apply_step(st, enable)
 
+            if snap is not None:
+                self._backups[tweak_id] = snap
+                self._save_backups()
             return {"ok": True}
         except PermissionError:
             return {"ok": False, "needsAdmin": True, "error": "Для системного твика нужны права администратора"}

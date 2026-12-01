@@ -67,6 +67,7 @@ let isQuitting = false;
 let latestMetrics = null;
 let latestStartup = null;
 let latestTweaks = null;
+let latestNetworkInfo = null;
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const APP_DIR = app.isPackaged ? app.getAppPath() : ROOT_DIR;
@@ -132,6 +133,7 @@ function showWindow() {
 
 function hideWindowToTray() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  sendDaemonCommand({ action: 'stop_live_ping' });
   const win = mainWindow;
   mainWindow = null;
   win.destroy();
@@ -213,6 +215,23 @@ function startPythonDaemon() {
         } else if (msg.type === 'ping_result') {
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('daemon:ping', msg.items || []);
+          }
+        } else if (msg.type === 'network_info') {
+          latestNetworkInfo = msg;
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('daemon:network-info', msg);
+          }
+        } else if (msg.type === 'dns_benchmark') {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('daemon:dns-benchmark', msg.items || []);
+          }
+        } else if (msg.type === 'live_ping_tick') {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('daemon:live-ping', msg);
+          }
+        } else if (msg.type === 'traceroute_result') {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('daemon:traceroute', msg);
           }
         } else if (msg.type === 'action_result') {
           if (mainWindow && !mainWindow.isDestroyed()) {
@@ -321,6 +340,7 @@ function createWindow(startHiddenOverride = null) {
     if (latestMetrics) mainWindow.webContents.send('daemon:metrics', latestMetrics);
     if (latestStartup) mainWindow.webContents.send('daemon:startup', latestStartup);
     if (latestTweaks) mainWindow.webContents.send('daemon:tweaks', latestTweaks);
+    if (latestNetworkInfo) mainWindow.webContents.send('daemon:network-info', latestNetworkInfo);
     mainWindow.webContents.send('app:settings', appSettings);
     mainWindow.focus();
   });
@@ -338,6 +358,7 @@ ipcMain.on('daemon:command', (_, cmd) => {
     if (latestMetrics) mainWindow.webContents.send('daemon:metrics', latestMetrics);
     if (latestStartup) mainWindow.webContents.send('daemon:startup', latestStartup);
     if (latestTweaks) mainWindow.webContents.send('daemon:tweaks', latestTweaks);
+    if (latestNetworkInfo) mainWindow.webContents.send('daemon:network-info', latestNetworkInfo);
   }
   sendDaemonCommand(cmd);
 });

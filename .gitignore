@@ -6,6 +6,7 @@ release/
 systemhub-config.json
 systemhub-app.json
 tweaks-backup.json
+network-backup.json
 *.lnk
 *.bat
 __pycache__/

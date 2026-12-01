@@ -7,6 +7,7 @@ import { ConfirmDialog } from './ConfirmDialog.jsx';
 const CATEGORIES = [
   { id: 'all', label: 'Все' },
   { id: 'gaming', label: 'Игры' },
+  { id: 'network', label: 'Сеть' },
   { id: 'privacy', label: 'Приватность' },
   { id: 'ui', label: 'Интерфейс' },
   { id: 'system', label: 'Система' },

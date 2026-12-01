@@ -7,13 +7,11 @@
   - Сброс DNS и кэша шейдеров DirectX (без удаления конфигов игр)
 """
 
-from concurrent.futures import ThreadPoolExecutor
+from network_engine import ping_all_servers
 import ctypes
 import os
-import re
 import shutil
 import subprocess
-import time
 import psutil
 
 WATCHED_GAMES = {
@@ -36,15 +34,6 @@ WATCHED_GAMES = {
     "marvel-win64-shipping.exe": "Marvel Rivals",
     "cyberpunk2077.exe": "Cyberpunk 2077",
 }
-
-PING_SERVERS = [
-    {"id": "msk", "name": "Москва · СНГ", "host": "77.88.8.8", "region": "RU / СНГ"},
-    {"id": "cf", "name": "Европа · Edge", "host": "1.1.1.1", "region": "Быстрый маршрут"},
-    {"id": "fra", "name": "Франкфурт", "host": "185.25.182.1", "region": "EU Central"},
-    {"id": "vie", "name": "Вена · Valve", "host": "146.66.155.1", "region": "EU East / South"},
-    {"id": "gdns", "name": "Google · Глобал", "host": "8.8.8.8", "region": "Global"},
-    {"id": "lux", "name": "Люксембург", "host": "146.66.152.1", "region": "EU West"},
-]
 
 
 class GamingEngine:
@@ -139,38 +128,8 @@ class GamingEngine:
             **timer_info,
         }
 
-    @staticmethod
-    def _ping_one(srv: dict) -> dict:
-        host = srv["host"]
-        try:
-            r = subprocess.run(
-                ["ping", "-n", "4", "-w", "750", host],
-                capture_output=True,
-                encoding="cp866",
-                errors="ignore",
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                timeout=5,
-            )
-            out = r.stdout or ""
-            times = []
-            for m in re.finditer(r"(?:time|время)[=<]\s*(\d+)\s*(?:ms|мс)", out, re.I):
-                times.append(int(m.group(1)))
-            if times:
-                avg = round(sum(times) / len(times))
-                jitter = max(times) - min(times) if len(times) > 1 else 0
-                loss = round((4 - len(times)) * 25)
-                return {**srv, "ok": True, "avgMs": avg, "jitterMs": jitter, "lossPct": max(0, loss)}
-            m_avg = re.search(r"(?:Average|Среднее)\s*=\s*(\d+)\s*(?:ms|мс)", out, re.I)
-            if m_avg:
-                return {**srv, "ok": True, "avgMs": int(m_avg.group(1)), "jitterMs": 0, "lossPct": 0}
-        except Exception:
-            pass
-        return {**srv, "ok": False, "avgMs": None, "jitterMs": None, "lossPct": 100}
-
     def ping_servers(self) -> list:
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            results = list(pool.map(self._ping_one, PING_SERVERS))
-        return results
+        return ping_all_servers()
 
     @staticmethod
     def clean_game_caches() -> dict:

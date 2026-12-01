@@ -12,6 +12,7 @@ import {
   X,
   ShieldCheck,
   ShieldAlert,
+  Network,
 } from 'lucide-react';
 import { OverviewPanel } from './components/OverviewPanel.jsx';
 import { GamingPanel } from './components/GamingPanel.jsx';
@@ -20,10 +21,12 @@ import { StartupPanel } from './components/StartupPanel.jsx';
 import { TweaksPanel } from './components/TweaksPanel.jsx';
 import { AppsPanel } from './components/AppsPanel.jsx';
 import { SettingsModal } from './components/SettingsModal.jsx';
+import { NetworkPanel } from './components/NetworkPanel.jsx';
 
 const NAV_ITEMS = [
   { id: 'overview', label: 'Мониторинг и ОЗУ', icon: Activity },
   { id: 'gaming', label: 'Игры и FPS', icon: Gamepad2 },
+  { id: 'network', label: 'Пинг и сеть', icon: Network },
   { id: 'processes', label: 'Процессы', icon: ListTree },
   { id: 'startup', label: 'Автозагрузка', icon: Power },
   { id: 'tweaks', label: 'Твики Windows', icon: Sliders },
@@ -41,6 +44,15 @@ export default function App() {
   const [tweaks, setTweaks] = useState([]);
   const [apps, setApps] = useState([]);
   const [appsLoaded, setAppsLoaded] = useState(false);
+  const [networkInfo, setNetworkInfo] = useState(null);
+  const [networkProcesses, setNetworkProcesses] = useState([]);
+  const [dnsResults, setDnsResults] = useState([]);
+  const [benchmarkingDns, setBenchmarkingDns] = useState(false);
+  const [livePing, setLivePing] = useState([]);
+  const [livePingActive, setLivePingActive] = useState(false);
+  const [livePingHost, setLivePingHost] = useState('162.254.198.1');
+  const [traceroute, setTraceroute] = useState(null);
+  const [tracerouting, setTracerouting] = useState(false);
   const [config, setConfig] = useState({
     pollIntervalSec: 2,
     autoCleanRam: false,
@@ -48,6 +60,7 @@ export default function App() {
     gameAutoBoost: false,
     gameAutoCleanRam: true,
     manualTimer05ms: false,
+    wifiAntiScanOnGame: true,
   });
   const [appSettings, setAppSettings] = useState({ autoLaunch: false, startMinimized: false });
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -98,6 +111,7 @@ export default function App() {
       if (data.metrics) setMetrics(data.metrics);
       if (data.gaming) setGaming(data.gaming);
       if (data.processes) setProcesses(data.processes);
+      if (data.networkProcs) setNetworkProcesses(data.networkProcs);
       if (data.config) setConfig((p) => ({ ...p, ...data.config }));
     });
     const u2 = api.onStartupList((items) => setStartup(items || []));
@@ -116,6 +130,21 @@ export default function App() {
       setPingResults(items || []);
       setPinging(false);
     });
+    const u9 = api.onNetworkInfo?.((data) => {
+      setNetworkInfo(data?.info || null);
+      setNetworkProcesses(data?.procs || []);
+    });
+    const u10 = api.onDnsBenchmark?.((items) => {
+      setDnsResults(items || []);
+      setBenchmarkingDns(false);
+    });
+    const u11 = api.onLivePing?.((sample) => {
+      setLivePing((items) => [...items.slice(-49), sample]);
+    });
+    const u12 = api.onTraceroute?.((result) => {
+      setTraceroute(result || null);
+      setTracerouting(false);
+    });
 
     api.requestAll();
     api.requestAppSettings();
@@ -129,11 +158,48 @@ export default function App() {
       u6?.();
       u7?.();
       u8?.();
+      u9?.();
+      u10?.();
+      u11?.();
+      u12?.();
     };
   }, [showToast]);
 
+  const handleToggleLivePing = useCallback(
+    (host) => {
+      if (livePingActive) {
+        window.systemHub?.stopLivePing?.();
+        setLivePingActive(false);
+      } else {
+        setLivePing([]);
+        setLivePingHost(host);
+        setLivePingActive(true);
+        window.systemHub?.startLivePing?.(host);
+      }
+    },
+    [livePingActive]
+  );
+
+  const handleSelectLiveHost = useCallback(
+    (host) => {
+      setLivePingHost(host);
+      if (livePingActive) {
+        setLivePing([]);
+        window.systemHub?.startLivePing?.(host);
+      }
+    },
+    [livePingActive]
+  );
+
   const switchTab = (next) => {
     if (next === tab) return;
+    if (tab === 'network' && livePingActive) {
+      window.systemHub?.stopLivePing?.();
+      setLivePingActive(false);
+    }
+    if (next === 'network' && !networkInfo) {
+      window.systemHub?.refreshNetwork?.();
+    }
     if (!document.startViewTransition) {
       setTab(next);
       return;
@@ -330,6 +396,55 @@ export default function App() {
               loaded={appsLoaded}
               onRefresh={() => window.systemHub?.refreshApps()}
               onRemoveApps={(ids) => window.systemHub?.removeApps(ids)}
+            />
+          )}
+
+          {tab === 'network' && (
+            <NetworkPanel
+              networkInfo={networkInfo}
+              networkProcs={networkProcesses}
+              pingResults={pingResults}
+              pinging={pinging}
+              dnsBenchmark={dnsResults}
+              benchmarkingDns={benchmarkingDns}
+              livePingHistory={livePing}
+              livePingActive={livePingActive}
+              livePingHost={livePingHost}
+              traceroute={traceroute}
+              tracerouting={tracerouting}
+              tweaks={tweaks}
+              config={config}
+              isAdmin={isAdmin}
+              busyAction={busyAction}
+              onRefreshNetwork={() => window.systemHub?.refreshNetwork?.()}
+              onTurboBoost={() => {
+                setBusyAction('turbo_network');
+                window.systemHub?.turboNetworkBoost?.();
+              }}
+              onFlushNetwork={() => window.systemHub?.flushNetwork?.()}
+              onPingServers={() => {
+                setPinging(true);
+                window.systemHub?.pingServers?.();
+              }}
+              onBenchmarkDns={() => {
+                setBenchmarkingDns(true);
+                window.systemHub?.benchmarkDns?.();
+              }}
+              onSetDnsPreset={(presetId) => window.systemHub?.setDnsPreset?.(presetId)}
+              onSetWifiAutoconfig={(enabled) => window.systemHub?.setWifiAutoconfig?.(enabled)}
+              onToggleLivePing={handleToggleLivePing}
+              onSelectLiveHost={handleSelectLiveHost}
+              onRunTraceroute={(host) => {
+                setTracerouting(true);
+                window.systemHub?.runTraceroute?.(host);
+              }}
+              onApplyTweak={(id, val) => window.systemHub?.applyTweak(id, val)}
+              onUpdateConfig={(patch) => {
+                setConfig((p) => ({ ...p, ...patch }));
+                window.systemHub?.setConfig(patch);
+              }}
+              onKillProcess={(name) => window.systemHub?.killProcess(name)}
+              onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
             />
           )}
         </main>

@@ -341,6 +341,19 @@ th[aria-sort="descending"] > button svg.sort-icon {
   clip-path: inset(50%);
 }
 
+/* Choice cards без сдвига макета при выборе (card guide) */
+.choice-card {
+  border: 2px solid transparent;
+  transition: border-color 160ms ease, background-color 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.choice-card:has(> input:checked) {
+  border-color: var(--ios-blue);
+}
+.choice-card:has(> input:focus-visible) {
+  outline: 2px solid var(--ios-blue);
+  outline-offset: 2px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   ::view-transition-group(*),
   ::view-transition-old(*),

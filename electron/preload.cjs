@@ -17,6 +17,15 @@ contextBridge.exposeInMainWorld('systemHub', {
   createRestorePoint: () => ipcRenderer.send('daemon:command', { action: 'create_restore_point' }),
   pingServers: () => ipcRenderer.send('daemon:command', { action: 'ping_servers' }),
   cleanGameCaches: () => ipcRenderer.send('daemon:command', { action: 'clean_game_caches' }),
+  refreshNetwork: () => ipcRenderer.send('daemon:command', { action: 'refresh_network' }),
+  benchmarkDns: () => ipcRenderer.send('daemon:command', { action: 'benchmark_dns' }),
+  setDnsPreset: (presetId) => ipcRenderer.send('daemon:command', { action: 'set_dns_preset', presetId }),
+  setWifiAutoconfig: (enabled) => ipcRenderer.send('daemon:command', { action: 'set_wifi_autoconfig', enabled }),
+  flushNetwork: () => ipcRenderer.send('daemon:command', { action: 'flush_network' }),
+  runTraceroute: (host) => ipcRenderer.send('daemon:command', { action: 'run_traceroute', host }),
+  turboNetworkBoost: () => ipcRenderer.send('daemon:command', { action: 'turbo_network_boost' }),
+  startLivePing: (host) => ipcRenderer.send('daemon:command', { action: 'start_live_ping', host }),
+  stopLivePing: () => ipcRenderer.send('daemon:command', { action: 'stop_live_ping' }),
 
   refreshApps: () => ipcRenderer.send('daemon:command', { action: 'refresh_apps' }),
   removeApps: (packageIds) => ipcRenderer.send('daemon:command', { action: 'remove_apps', packageIds }),
@@ -54,6 +63,26 @@ contextBridge.exposeInMainWorld('systemHub', {
     const h = (_, items) => cb(items);
     ipcRenderer.on('daemon:ping', h);
     return () => ipcRenderer.removeListener('daemon:ping', h);
+  },
+  onNetworkInfo: (cb) => {
+    const h = (_, data) => cb(data);
+    ipcRenderer.on('daemon:network-info', h);
+    return () => ipcRenderer.removeListener('daemon:network-info', h);
+  },
+  onDnsBenchmark: (cb) => {
+    const h = (_, items) => cb(items);
+    ipcRenderer.on('daemon:dns-benchmark', h);
+    return () => ipcRenderer.removeListener('daemon:dns-benchmark', h);
+  },
+  onLivePing: (cb) => {
+    const h = (_, data) => cb(data);
+    ipcRenderer.on('daemon:live-ping', h);
+    return () => ipcRenderer.removeListener('daemon:live-ping', h);
+  },
+  onTraceroute: (cb) => {
+    const h = (_, data) => cb(data);
+    ipcRenderer.on('daemon:traceroute', h);
+    return () => ipcRenderer.removeListener('daemon:traceroute', h);
   },
   onActionResult: (cb) => {
     const h = (_, data) => cb(data);

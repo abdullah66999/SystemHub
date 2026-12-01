@@ -19,7 +19,7 @@ export function GamingPanel({
   const [cleaningCache, setCleaningCache] = useState(false);
 
   const g = gaming || {};
-  const gamingTweaks = (tweaks || []).filter((t) => t.category === 'gaming');
+  const gamingTweaks = (tweaks || []).filter((t) => t.category === 'gaming' || t.id === 'disable_net_throttling');
 
   const handleFlush = () => {
     setCleaningCache(true);
