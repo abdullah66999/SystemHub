@@ -74,7 +74,7 @@ export function OverviewPanel({
   const [selectedKill, setSelectedKill] = useState([]);
   const [heavyWithStandby, setHeavyWithStandby] = useState(true);
 
-  // Топ фоновых пожирателей ОЗУ, которых безопасно закрыть галочками
+  // Топ-4 фоновых пожирателя ОЗУ для чистой 2×2 сетки без внутреннего скролла и обрезки строк
   const ramHogs = useMemo(() => {
     const activeLow = (g.activeGame || '').replace('.exe', '').toLowerCase();
     return (processes || [])
@@ -83,7 +83,7 @@ export function OverviewPanel({
         if (activeLow && (p.name || '').toLowerCase().includes(activeLow)) return false;
         return true;
       })
-      .slice(0, 6);
+      .slice(0, 4);
   }, [processes, g.activeGame]);
 
   const activeKillNames = useMemo(() => {
@@ -463,22 +463,22 @@ export function OverviewPanel({
           )}
         </div>
 
-        {/* Правая карточка: Жёсткая зачистка ОЗУ по галочкам */}
-        <div className="liquid-glass rounded-[28px] p-5 flex flex-col justify-between gap-3">
+        {/* Правая карточка: Жёсткая зачистка ОЗУ — аккуратная сетка 2×2 без внутреннего скролла */}
+        <div className="liquid-glass rounded-[28px] p-5 flex flex-col justify-between gap-3.5">
           <div className="flex items-start justify-between gap-2">
             <div className="flex flex-col gap-0.5 min-w-0">
               <div className="inline-flex items-center gap-1.5 text-[15px] font-bold">
                 <Flame className="w-4 h-4 text-[#FF9500] shrink-0" />
                 <span>Жёсткая зачистка ОЗУ</span>
                 <GlassTooltip
-                  title="Выгрузка жирного фона по галочкам"
-                  text="Активные программы (браузеры, лаунчеры, мессенджеры) держат свою память пока не закрыты. Отметьте лишние галочками — они закроются, а кэш Standby сбросится следом."
+                  title="Выгрузка жирного фона по клику"
+                  text="Активные программы (браузеры, лаунчеры, мессенджеры) держат память пока не закрыты. Выберите лишние карточки — они закроются, а кэш Standby сбросится следом."
                 />
               </div>
-              <span className="text-[12px] text-[var(--text-secondary)]">
+              <span className="text-[12px] text-[var(--text-secondary)] truncate">
                 {activeKillNames.length > 0
                   ? `Выбрано: ${activeKillNames.length} (~${selectedRamMb} МБ)`
-                  : 'Отметьте фоновые программы для реальной разгрузки ОЗУ'}
+                  : 'Выберите фоновые программы для разгрузки ОЗУ'}
               </span>
             </div>
 
@@ -488,63 +488,69 @@ export function OverviewPanel({
                 onClick={toggleSelectAllHogs}
                 className="px-2.5 py-1 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[11.5px] font-semibold ios-spring cursor-pointer shrink-0"
               >
-                {activeKillNames.length === ramHogs.length ? 'Снять всё' : 'Выбрать топ'}
+                {activeKillNames.length === ramHogs.length ? 'Снять всё' : 'Выбрать все'}
               </button>
             )}
           </div>
 
-          <div className="rounded-2xl bg-[var(--glass-subtle)] p-1.5 flex flex-col gap-1 max-h-[168px] overflow-y-auto soft-scroll">
-            {ramHogs.length === 0 ? (
-              <div className="px-3 py-5 text-center text-[12px] text-[var(--text-secondary)]">
-                Тяжёлого фона свыше 40 МБ сейчас не найдено
-              </div>
-            ) : (
-              ramHogs.map((proc) => {
+          {ramHogs.length === 0 ? (
+            <div className="rounded-2xl bg-[var(--glass-subtle)] px-4 py-7 text-center text-[12px] text-[var(--text-secondary)]">
+              Тяжёлого фона свыше 40 МБ сейчас не найдено
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-2">
+              {ramHogs.map((proc) => {
                 const checked = activeKillNames.includes(proc.name);
                 return (
                   <button
                     key={proc.name}
                     type="button"
                     onClick={() => toggleKillName(proc.name)}
-                    className={`w-full px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
-                      checked ? 'bg-[#007AFF]/12' : 'hover:bg-[var(--glass-hover)]'
+                    className={`rounded-2xl px-3 py-2.5 flex flex-col gap-1 text-left ios-spring cursor-pointer border transition-colors ${
+                      checked
+                        ? 'bg-[#007AFF]/12 border-[#007AFF]/45'
+                        : 'bg-[var(--glass-subtle)] border-transparent hover:bg-[var(--glass-hover)]'
                     }`}
                   >
-                    <span className="inline-flex items-center gap-2 min-w-0">
+                    <div className="flex items-center justify-between gap-1.5 min-w-0">
+                      <span className="text-[12.5px] font-semibold truncate text-[var(--text-primary)]">
+                        {proc.displayName || proc.name}
+                      </span>
                       <span
-                        className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                        className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 transition-colors ${
                           checked
                             ? 'bg-[#007AFF] border-[#007AFF] text-white'
-                            : 'border-[var(--text-secondary)]/40 bg-transparent'
+                            : 'border-[var(--text-tertiary)]/55 bg-transparent'
                         }`}
                       >
-                        {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                        {checked && <Check className="w-2.5 h-2.5 stroke-[3]" />}
                       </span>
-                      <span className="text-[12.5px] font-semibold truncate">{proc.displayName || proc.name}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-[12px] font-bold tabular-nums text-[var(--text-primary)]">
+                        {Math.round(proc.ramMb)} МБ
+                      </span>
                       {proc.count > 1 && (
-                        <span className="text-[10.5px] px-1.5 py-0.2 rounded-full bg-[var(--glass-hover)] text-[var(--text-secondary)] tabular-nums">
+                        <span className="text-[10.5px] text-[var(--text-secondary)] tabular-nums">
                           ×{proc.count}
                         </span>
                       )}
-                    </span>
-                    <span className="text-[12px] font-bold tabular-nums text-[var(--text-secondary)] shrink-0">
-                      {Math.round(proc.ramMb)} МБ
-                    </span>
+                    </div>
                   </button>
                 );
-              })
-            )}
-          </div>
+              })}
+            </div>
+          )}
 
           <div className="flex items-center justify-between gap-2 pt-0.5">
             <button
               type="button"
               onClick={() => setHeavyWithStandby((v) => !v)}
-              className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] cursor-pointer select-none"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[var(--glass-subtle)] hover:bg-[var(--glass-hover)] text-[11.5px] font-medium text-[var(--text-secondary)] ios-spring cursor-pointer select-none"
             >
               <span
-                className={`w-3.5 h-3.5 rounded flex items-center justify-center border transition-colors ${
-                  heavyWithStandby ? 'bg-[#34C759] border-[#34C759] text-white' : 'border-[var(--text-secondary)]/40'
+                className={`w-3.5 h-3.5 rounded-full flex items-center justify-center border transition-colors ${
+                  heavyWithStandby ? 'bg-[#34C759] border-[#34C759] text-white' : 'border-[var(--text-tertiary)]/55'
                 }`}
               >
                 {heavyWithStandby && <Check className="w-2.5 h-2.5 stroke-[3]" />}
@@ -556,9 +562,13 @@ export function OverviewPanel({
               type="button"
               disabled={busyAction === 'clean_ram_heavy' || (activeKillNames.length === 0 && !heavyWithStandby)}
               onClick={() => onCleanRamHeavy?.(activeKillNames, heavyWithStandby)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#FF9500] hover:bg-[#ff9f1a] text-white text-[12px] font-semibold ios-spring cursor-pointer disabled:opacity-50"
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[12px] font-semibold ios-spring cursor-pointer disabled:opacity-50 ${
+                activeKillNames.length > 0
+                  ? 'bg-[#FF9500] hover:bg-[#ff9f1a] text-white'
+                  : 'liquid-pill hover:bg-[var(--glass-hover)] text-[var(--text-primary)]'
+              }`}
             >
-              <Flame className={`w-3.5 h-3.5 ${busyAction === 'clean_ram_heavy' ? 'animate-pulse' : ''}`} />
+              <Flame className={`w-3.5 h-3.5 ${activeKillNames.length === 0 ? 'text-[#FF9500]' : ''} ${busyAction === 'clean_ram_heavy' ? 'animate-pulse' : ''}`} />
               {busyAction === 'clean_ram_heavy'
                 ? 'Выгрузка…'
                 : activeKillNames.length > 0

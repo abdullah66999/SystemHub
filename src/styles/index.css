@@ -251,10 +251,21 @@ input[type="range"].liquid-slider::-webkit-slider-thumb {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
 }
 
+/* Скрываем полосы прокрутки во всём приложении, сохраняя плавный скролл колёсиком и трекпадом */
+.soft-scroll,
+.app-shell * {
+  scrollbar-width: none;
+}
+
 .soft-scroll {
   overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--glass-hover) transparent;
+}
+
+@supports not (scrollbar-width: none) {
+  .soft-scroll::-webkit-scrollbar,
+  .app-shell *::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 /* Нативные модалки <dialog closedby="any"> с блокировкой скролла фона (dialog + light-dismiss-a-dialog) */

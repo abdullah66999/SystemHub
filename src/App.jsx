@@ -572,7 +572,7 @@ export default function App() {
           )}
         </aside>
 
-        <main className="flex-1 min-w-0 soft-scroll pr-1" style={{ viewTransitionName: 'panel-body' }}>
+        <main className="flex-1 min-w-0 soft-scroll" style={{ viewTransitionName: 'panel-body' }}>
           {tab === 'overview' && (
             <OverviewPanel
               metrics={metrics}
