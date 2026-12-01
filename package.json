@@ -1,6 +1,6 @@
 {
   "name": "system-hub",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "description": "SystemHub — мониторинг ПК, чистка ОЗУ/Standby, автозагрузка с планировщиком, Анти-ИИ твики, анализатор диска, пинг-радар, Антивирус с YARA-X и Gemini ИИ в стиле Apple Liquid Glass",
   "author": "Fozzi",
   "main": "electron/main.cjs",

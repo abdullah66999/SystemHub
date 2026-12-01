@@ -54,9 +54,10 @@ export default function App() {
 
   const [processes, setProcesses] = useState([]);
   const [startup, setStartup] = useState([]);
+  const [pendingStartup, setPendingStartup] = useState({});
   const [refreshingStartup, setRefreshingStartup] = useState(false);
   const [tweaks, setTweaks] = useState([]);
-  const [pendingTweakId, setPendingTweakId] = useState(null);
+  const [pendingTweaks, setPendingTweaks] = useState({});
   const [apps, setApps] = useState([]);
   const [appsLoaded, setAppsLoaded] = useState(false);
   const [refreshingApps, setRefreshingApps] = useState(false);
@@ -117,6 +118,8 @@ export default function App() {
   const [busyAction, setBusyAction] = useState(null);
   const [toast, setToast] = useState(null);
   const toastTimerRef = useRef(null);
+  const configRevRef = useRef(0);
+  const lastConfigEditAtRef = useRef(0);
 
   const [themeMode, setThemeMode] = useState(() => {
     try {
@@ -164,7 +167,23 @@ export default function App() {
       if (data.baseline !== undefined) setBaseline(data.baseline);
       if (data.processes) setProcesses(data.processes);
       if (data.networkProcs) setNetworkProcesses(data.networkProcs);
-      if (data.config) setConfig((p) => ({ ...p, ...data.config }));
+    });
+    const u1c = api.onConfig?.((msg) => {
+      const cfg = msg?.config;
+      if (!cfg) return;
+      if (typeof msg.clientRev === 'number') {
+        if (msg.clientRev < configRevRef.current) return;
+        setConfig((p) => ({ ...p, ...cfg }));
+        return;
+      }
+      // Фоновое обновление (первый запуск или add/remove customServers) не затирает свежий клик пользователя
+      if (Date.now() - lastConfigEditAtRef.current < 1500) {
+        if (cfg.customServers) {
+          setConfig((p) => ({ ...p, customServers: cfg.customServers }));
+        }
+        return;
+      }
+      setConfig((p) => ({ ...p, ...cfg }));
     });
     const u2 = api.onStartupList((items) => {
       setStartup(items || []);
@@ -172,7 +191,6 @@ export default function App() {
     });
     const u3 = api.onTweaksList((items) => {
       setTweaks(items || []);
-      setPendingTweakId(null);
     });
     const u4 = api.onAppsList((items) => {
       setApps(items || []);
@@ -183,7 +201,27 @@ export default function App() {
     const u5 = api.onToast((m) => m?.body && showToast(m.body));
     const u6 = api.onActionResult((res) => {
       setBusyAction(null);
-      if (res?.action === 'apply_tweak') setPendingTweakId(null);
+      if (res?.action === 'apply_tweak') {
+        setPendingTweaks((prev) => {
+          if (res?.id && res.id in prev) {
+            const next = { ...prev };
+            delete next[res.id];
+            return next;
+          }
+          return {};
+        });
+      }
+      if (res?.action === 'toggle_startup') {
+        setPendingStartup((prev) => {
+          if (res?.id && res.id in prev) {
+            const next = { ...prev };
+            delete next[res.id];
+            return next;
+          }
+          return {};
+        });
+      }
+      if (res?.action === 'revert_all_tweaks') setPendingTweaks({});
       if (res?.action === 'clean_game_caches') setCleaningCache(false);
       if (res?.action === 'refresh_startup') setRefreshingStartup(false);
       if (res?.action === 'refresh_apps') setRefreshingApps(false);
@@ -275,11 +313,18 @@ export default function App() {
     api.requestAppSettings();
 
     return () => {
-      [u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u17, u18, u19, u20, u21, u22, u23, u24].forEach((fn) => fn?.());
+      [u1, u1c, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u17, u18, u19, u20, u21, u22, u23, u24].forEach((fn) => fn?.());
     };
   }, [showToast]);
 
   const isAdmin = Boolean(metrics?.isAdmin);
+
+  const handleUpdateConfig = useCallback((patch) => {
+    const rev = ++configRevRef.current;
+    lastConfigEditAtRef.current = Date.now();
+    setConfig((p) => ({ ...p, ...patch }));
+    window.systemHub?.setConfig(patch, rev);
+  }, []);
 
   const handleToggleLivePing = useCallback(
     (host) => {
@@ -313,7 +358,7 @@ export default function App() {
         showToast('Нужны права администратора — нажмите «Режим Админа» в шапке окна');
         return;
       }
-      setPendingTweakId(id);
+      setPendingTweaks((prev) => ({ ...prev, [id]: enabled }));
       window.systemHub?.applyTweak(id, enabled);
     },
     [showToast]
@@ -325,6 +370,7 @@ export default function App() {
         showToast('Для системных пунктов и планировщика нажмите «Режим Админа» вверху');
         return;
       }
+      setPendingStartup((prev) => ({ ...prev, [id]: enabled }));
       window.systemHub?.toggleStartup(id, enabled);
     },
     [showToast]
@@ -362,7 +408,7 @@ export default function App() {
       const api = window.systemHub;
       if (!api || !act) return;
       if (act.actionType === 'apply_tweak' && act.param) {
-        setPendingTweakId(act.param);
+        setPendingTweaks((prev) => ({ ...prev, [act.param]: true }));
         api.applyTweak(act.param, true);
       } else if (act.actionType === 'turbo_network') {
         setBusyAction('turbo_network');
@@ -561,10 +607,7 @@ export default function App() {
                 window.systemHub?.createRestorePoint();
               }}
               onSaveBaseline={() => window.systemHub?.saveBaseline?.()}
-              onUpdateConfig={(patch) => {
-                setConfig((p) => ({ ...p, ...patch }));
-                window.systemHub?.setConfig(patch);
-              }}
+              onUpdateConfig={handleUpdateConfig}
               onOpenAiDiag={() => handleDiagnoseAi('general')}
               onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
             />
@@ -577,14 +620,11 @@ export default function App() {
               tweaks={tweaks}
               thieves={thieves}
               isAdmin={isAdmin}
-              pendingTweakId={pendingTweakId}
+              pendingTweaks={pendingTweaks}
               pingResults={pingResults}
               pinging={pinging}
               cleaningCache={cleaningCache}
-              onUpdateConfig={(patch) => {
-                setConfig((p) => ({ ...p, ...patch }));
-                window.systemHub?.setConfig(patch);
-              }}
+              onUpdateConfig={handleUpdateConfig}
               onApplyTweak={handleApplyTweak}
               onPingServers={() => {
                 setPinging(true);
@@ -616,7 +656,7 @@ export default function App() {
               bufferbloat={bufferbloat}
               bufferbloating={bufferbloating}
               tweaks={tweaks}
-              pendingTweakId={pendingTweakId}
+              pendingTweaks={pendingTweaks}
               config={config}
               isAdmin={isAdmin}
               busyAction={busyAction}
@@ -658,10 +698,7 @@ export default function App() {
                 window.systemHub?.runBufferbloat?.(host);
               }}
               onApplyTweak={handleApplyTweak}
-              onUpdateConfig={(patch) => {
-                setConfig((p) => ({ ...p, ...patch }));
-                window.systemHub?.setConfig(patch);
-              }}
+              onUpdateConfig={handleUpdateConfig}
               onKillProcess={(name) => window.systemHub?.killProcess(name)}
               onOpenAiDiag={() => handleDiagnoseAi('network')}
               onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
@@ -744,10 +781,7 @@ export default function App() {
                 setAvAiLoadingTarget(key);
                 window.systemHub?.avAiAnalyze?.(finding);
               }}
-              onUpdateConfig={(patch) => {
-                setConfig((p) => ({ ...p, ...patch }));
-                window.systemHub?.setConfig(patch);
-              }}
+              onUpdateConfig={handleUpdateConfig}
               onDismissAlerts={() => setAvAlerts([])}
               onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
             />
@@ -764,6 +798,7 @@ export default function App() {
           {tab === 'startup' && (
             <StartupPanel
               items={startup}
+              pendingStartup={pendingStartup}
               isAdmin={isAdmin}
               refreshing={refreshingStartup}
               onRefresh={() => {
@@ -781,7 +816,7 @@ export default function App() {
             <TweaksPanel
               tweaks={tweaks}
               isAdmin={isAdmin}
-              pendingTweakId={pendingTweakId}
+              pendingTweaks={pendingTweaks}
               onApplyTweak={handleApplyTweak}
               onRevertAll={() => window.systemHub?.revertAllTweaks()}
               onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
@@ -828,10 +863,7 @@ export default function App() {
         onThemeChange={handleThemeChange}
         config={config}
         appSettings={appSettings}
-        onUpdateConfig={(patch) => {
-          setConfig((p) => ({ ...p, ...patch }));
-          window.systemHub?.setConfig(patch);
-        }}
+        onUpdateConfig={handleUpdateConfig}
         onSetAppSettings={(patch) => {
           setAppSettings((p) => ({ ...p, ...patch }));
           window.systemHub?.setAppSettings(patch);

@@ -70,6 +70,8 @@ class GamingEngine:
         self._lowered_pids = {}  # pid -> original nice
         self._last_standby_purge = 0.0
         self._baseline_path = os.path.join(data_dir, "benchmark-baseline.json")
+        self._baseline_loaded = False
+        self._baseline_cache = None
 
     def get_timer_status(self) -> dict:
         if not self._ntdll:
@@ -110,15 +112,19 @@ class GamingEngine:
                 pass
         self._lowered_pids.clear()
 
-    def _apply_bg_focus(self):
-        for proc in psutil.process_iter(["pid", "name"]):
+    def _apply_bg_focus(self, snapshot: list = None):
+        if snapshot is not None:
+            candidates = [(pid, name) for pid, name, _, _ in snapshot if name and name.lower() in BG_THROTTLE_NAMES]
+        else:
+            candidates = []
+            for proc in psutil.process_iter(["pid", "name"]):
+                n = proc.info.get("name") or ""
+                if n.lower() in BG_THROTTLE_NAMES:
+                    candidates.append((proc.info["pid"], n))
+        for pid, _ in candidates:
+            if pid in self._lowered_pids:
+                continue
             try:
-                low = (proc.info.get("name") or "").lower()
-                if low not in BG_THROTTLE_NAMES:
-                    continue
-                pid = proc.info["pid"]
-                if pid in self._lowered_pids:
-                    continue
                 p = psutil.Process(pid)
                 orig = p.nice()
                 if orig not in (psutil.IDLE_PRIORITY_CLASS, psutil.BELOW_NORMAL_PRIORITY_CLASS):
@@ -138,15 +144,23 @@ class GamingEngine:
         avail_gb: float = 8.0,
         purge_standby_fn=None,
         game_focus_bg: bool = False,
+        snapshot: list = None,
     ):
         found_game = None
         found_pids = []
         try:
-            for proc in psutil.process_iter(["pid", "name"]):
-                low = (proc.info.get("name") or "").lower()
-                if low in WATCHED_GAMES:
-                    found_game = WATCHED_GAMES[low]
-                    found_pids.append(proc.info["pid"])
+            if snapshot is not None:
+                for pid, name, _, _ in snapshot:
+                    low = (name or "").lower()
+                    if low in WATCHED_GAMES:
+                        found_game = WATCHED_GAMES[low]
+                        found_pids.append(pid)
+            else:
+                for proc in psutil.process_iter(["pid", "name"]):
+                    low = (proc.info.get("name") or "").lower()
+                    if low in WATCHED_GAMES:
+                        found_game = WATCHED_GAMES[low]
+                        found_pids.append(proc.info["pid"])
         except Exception:
             pass
 
@@ -174,7 +188,7 @@ class GamingEngine:
                 except Exception:
                     pass
             if game_focus_bg:
-                self._apply_bg_focus()
+                self._apply_bg_focus(snapshot=snapshot)
             elif self._lowered_pids:
                 self.restore_background_priorities()
 
@@ -213,17 +227,17 @@ class GamingEngine:
         }
 
     @staticmethod
-    def detect_fps_thieves() -> list:
-        """Находит запущенные фоновые оверлеи, браузеры и торренты, способные красть FPS или стабильность пинга."""
+    def detect_fps_thieves(snapshot: list = None) -> list:
+        """Находит запущенные фоновые оверлеи, браузеры и торренты из общего снимка процессов (< 0.3 мс)."""
         found = {}
-        for proc in psutil.process_iter(["name", "memory_info"]):
-            try:
-                name = proc.info.get("name") or ""
+        if snapshot is not None:
+            for _, name, rss, _ in snapshot:
+                if not name:
+                    continue
                 low = name.lower()
                 if low not in FPS_THIEF_RULES:
                     continue
-                mi = proc.info.get("memory_info")
-                mb = (mi.rss / (1024 * 1024)) if mi else 0.0
+                mb = rss / (1024 * 1024)
                 title, reason = FPS_THIEF_RULES[low]
                 rec = found.setdefault(low, {
                     "name": name,
@@ -234,8 +248,27 @@ class GamingEngine:
                 })
                 rec["ramMb"] += mb
                 rec["count"] += 1
-            except Exception:
-                continue
+        else:
+            for proc in psutil.process_iter(["name", "memory_info"]):
+                try:
+                    name = proc.info.get("name") or ""
+                    low = name.lower()
+                    if low not in FPS_THIEF_RULES:
+                        continue
+                    mi = proc.info.get("memory_info")
+                    mb = (mi.rss / (1024 * 1024)) if mi else 0.0
+                    title, reason = FPS_THIEF_RULES[low]
+                    rec = found.setdefault(low, {
+                        "name": name,
+                        "title": title,
+                        "reason": reason,
+                        "ramMb": 0.0,
+                        "count": 0,
+                    })
+                    rec["ramMb"] += mb
+                    rec["count"] += 1
+                except Exception:
+                    continue
         items = list(found.values())
         for it in items:
             it["ramMb"] = round(it["ramMb"], 1)
@@ -255,15 +288,22 @@ class GamingEngine:
                 json.dump(snap, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
+        self._baseline_cache = snap
+        self._baseline_loaded = True
         return snap
 
     def load_baseline(self):
+        if self._baseline_loaded:
+            return self._baseline_cache
+        self._baseline_loaded = True
         if os.path.exists(self._baseline_path):
             try:
                 with open(self._baseline_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    self._baseline_cache = json.load(f)
+                    return self._baseline_cache
             except Exception:
                 pass
+        self._baseline_cache = None
         return None
 
     def ping_servers(self, custom_servers: list = None) -> list:

@@ -67,7 +67,7 @@ contextBridge.exposeInMainWorld('systemHub', {
   refreshApps: () => ipcRenderer.send('daemon:command', { action: 'refresh_apps' }),
   removeApps: (packageIds) => ipcRenderer.send('daemon:command', { action: 'remove_apps', packageIds }),
 
-  setConfig: (config) => ipcRenderer.send('daemon:command', { action: 'set_config', config }),
+  setConfig: (config, clientRev) => ipcRenderer.send('daemon:command', { action: 'set_config', config, clientRev }),
 
   requestAppSettings: () => ipcRenderer.send('app:get-settings'),
   setAppSettings: (patch) => ipcRenderer.send('app:set-settings', patch),
@@ -77,6 +77,7 @@ contextBridge.exposeInMainWorld('systemHub', {
   hideToTray: () => ipcRenderer.send('window:hide'),
 
   onMetrics: makeListener('daemon:metrics'),
+  onConfig: makeListener('daemon:config'),
   onStartupList: makeListener('daemon:startup'),
   onTweaksList: makeListener('daemon:tweaks'),
   onAppsList: makeListener('daemon:apps'),

@@ -72,6 +72,7 @@ let tray = null;
 let daemonProc = null;
 let isQuitting = false;
 let latestMetrics = null;
+let latestConfig = null;
 let latestStartup = null;
 let latestTweaks = null;
 let latestNetworkInfo = null;
@@ -140,6 +141,7 @@ function saveAppSettings(patch) {
 function sendCachedSnapshot(targetWin) {
   if (!targetWin || targetWin.isDestroyed()) return;
   const wc = targetWin.webContents;
+  if (latestConfig) wc.send('daemon:config', latestConfig);
   if (latestMetrics) wc.send('daemon:metrics', latestMetrics);
   if (latestStartup) wc.send('daemon:startup', latestStartup);
   if (latestTweaks) wc.send('daemon:tweaks', latestTweaks);
@@ -163,11 +165,13 @@ function showWindow() {
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
+  sendDaemonCommand({ action: 'set_ui_visible', visible: true });
 }
 
 function hideWindowToTray() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   sendDaemonCommand({ action: 'stop_live_ping' });
+  sendDaemonCommand({ action: 'set_ui_visible', visible: false });
   const win = mainWindow;
   mainWindow = null;
   win.destroy();
@@ -224,14 +228,15 @@ function startPythonDaemon() {
         const msg = JSON.parse(line);
         if (msg.type === 'metrics') {
           latestMetrics = msg;
-          if (msg.startup) latestStartup = msg.startup;
-          if (msg.tweaks) latestTweaks = msg.tweaks;
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('daemon:metrics', msg);
-            if (msg.startup) mainWindow.webContents.send('daemon:startup', msg.startup);
-            if (msg.tweaks) mainWindow.webContents.send('daemon:tweaks', msg.tweaks);
           }
           updateTrayFromMetrics(msg);
+        } else if (msg.type === 'config_updated') {
+          latestConfig = msg;
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('daemon:config', msg);
+          }
         } else if (msg.type === 'startup_list') {
           latestStartup = msg.items || [];
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:startup', latestStartup);
@@ -365,7 +370,12 @@ function registerAppProtocol() {
 
 function createWindow(startHiddenOverride = null) {
   const startHidden = startHiddenOverride !== null ? startHiddenOverride : process.argv.includes('--minimized');
-  if (startHidden) return;
+  if (startHidden) {
+    sendDaemonCommand({ action: 'set_ui_visible', visible: false });
+    return;
+  }
+
+  sendDaemonCommand({ action: 'set_ui_visible', visible: true });
 
   mainWindow = new BrowserWindow({
     width: 1180,
@@ -394,6 +404,13 @@ function createWindow(startHiddenOverride = null) {
   mainWindow.webContents.once('did-finish-load', () => {
     sendCachedSnapshot(mainWindow);
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
+  });
+
+  mainWindow.on('minimize', () => {
+    sendDaemonCommand({ action: 'set_ui_visible', visible: false });
+  });
+  mainWindow.on('restore', () => {
+    sendDaemonCommand({ action: 'set_ui_visible', visible: true });
   });
 
   mainWindow.on('close', (e) => {

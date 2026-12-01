@@ -9,7 +9,7 @@ export function GamingPanel({
   tweaks,
   thieves,
   isAdmin,
-  pendingTweakId,
+  pendingTweaks = {},
   pingResults,
   pinging,
   cleaningCache,
@@ -310,7 +310,8 @@ export function GamingPanel({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
           {gamingTweaks.map((t) => {
             const needsAdminLock = t.requiresAdmin && !isAdmin;
-            const isBusy = pendingTweakId === t.id;
+            const isBusy = Object.prototype.hasOwnProperty.call(pendingTweaks, t.id);
+            const displayChecked = isBusy ? Boolean(pendingTweaks[t.id]) : Boolean(t.enabled);
             return (
               <div
                 key={t.id}
@@ -343,9 +344,10 @@ export function GamingPanel({
                   type="checkbox"
                   role="switch"
                   aria-label={t.title}
-                  checked={Boolean(t.enabled)}
+                  checked={displayChecked}
+                  disabled={isBusy}
                   onChange={(e) => onApplyTweak(t.id, e.target.checked, needsAdminLock)}
-                  className={needsAdminLock ? 'opacity-65 cursor-pointer' : 'cursor-pointer'}
+                  className={isBusy ? 'opacity-65 cursor-wait' : needsAdminLock ? 'opacity-65 cursor-pointer' : 'cursor-pointer'}
                   {...{ switch: '' }}
                 />
               </div>

@@ -9,6 +9,7 @@
   - Встроенный ИИ-помощник Google Gemini через прямой доступ / Vercel-релей / прокси
 """
 
+import gc
 import json
 import os
 import sys
@@ -74,9 +75,13 @@ class SystemHubDaemon:
         self._last_gaming = None
         self._last_procs = []
         self._last_net_procs = []
+        self._last_thieves = []
         self._last_ping = []
         self._last_traceroute = None
         self._last_bufferbloat = None
+        self._ui_visible = True
+        self._poll_tick = 0
+        self._config_lock = threading.Lock()
 
     def _load_config(self) -> dict:
         cfg = dict(DEFAULT_CONFIG)
@@ -134,14 +139,28 @@ class SystemHubDaemon:
         self._live_ping_thread = t
         t.start()
 
+    def _emit_config(self, client_rev=None):
+        with self._config_lock:
+            cfg = dict(self.config)
+        msg = {"type": "config_updated", "config": cfg}
+        if client_rev is not None:
+            msg["clientRev"] = client_rev
+        self._send(msg)
+
     def _emit_network_snapshot(self):
         info = self.network.get_network_overview()
-        procs = self.network.get_network_processes(PROTECTED_PROCESSES, limit=14)
+        snap = self.monitor.snapshot_processes()
+        pid_map = {pid: (name, rss / (1024 * 1024)) for pid, name, rss, _ in snap}
+        procs = self.network.get_network_processes(PROTECTED_PROCESSES, limit=14, pid_map=pid_map)
         self._last_net_procs = procs
         self._send({"type": "network_info", "info": info, "procs": procs})
 
-    def _collect_state(self):
-        metrics = self.monitor.get_metrics()
+    def _collect_state(self, force_full: bool = False):
+        full_ui = force_full or self._ui_visible
+        need_snap = full_ui or bool(self.config.get("gameAutoBoost")) or bool(self.config.get("manualTimer05ms"))
+        snap = self.monitor.snapshot_processes() if need_snap else None
+
+        metrics = self.monitor.get_metrics(process_count=len(snap) if snap is not None else None)
         gaming_state = self.gaming.check_and_apply_auto_boost(
             bool(self.config.get("gameAutoBoost")),
             bool(self.config.get("gameAutoCleanRam", True)),
@@ -152,36 +171,53 @@ class SystemHubDaemon:
             avail_gb=metrics.get("ramAvailGb", 8.0),
             purge_standby_fn=self.monitor.purge_standby_list,
             game_focus_bg=bool(self.config.get("gameFocusBg", False)),
+            snapshot=snap,
         )
         self.network.sync_wifi_game_guard(
             gaming_state.get("activeGame"),
             bool(self.config.get("wifiAntiScanOnGame", True)) and bool(self.config.get("gameAutoBoost")),
         )
-        procs = self.monitor.get_processes(limit=75)
-        net_procs = self.network.get_network_processes(PROTECTED_PROCESSES, limit=14)
-        thieves = self.gaming.detect_fps_thieves()
-        baseline = self.gaming.load_baseline()
 
+        if full_ui:
+            procs = self.monitor.get_processes(limit=75, snapshot=snap)
+            thieves = self.gaming.detect_fps_thieves(snapshot=snap)
+            # Сетевые сокеты обновляем раз в 2 тика (каждые ~4с) или принудительно, используя уже снятый pid_map
+            if force_full or (self._poll_tick % 2 == 0):
+                pid_map = {pid: (name, rss / (1024 * 1024)) for pid, name, rss, _ in (snap or [])}
+                net_procs = self.network.get_network_processes(PROTECTED_PROCESSES, limit=14, pid_map=pid_map)
+            else:
+                net_procs = self._last_net_procs
+            self._last_procs = procs
+            self._last_net_procs = net_procs
+            self._last_thieves = thieves
+        else:
+            procs = self._last_procs
+            net_procs = self._last_net_procs
+            thieves = self._last_thieves
+
+        baseline = self.gaming.load_baseline()
         self._last_metrics = metrics
         self._last_gaming = gaming_state
-        self._last_procs = procs
-        self._last_net_procs = net_procs
-        return {
+
+        # Не отправляем config в каждом тике metrics — конфиг синхронизируется отдельно через config_updated (убирает отскок тумблеров)
+        payload = {
             "type": "metrics",
             "metrics": metrics,
             "gaming": gaming_state,
-            "thieves": thieves,
             "baseline": baseline,
-            "processes": procs,
-            "networkProcs": net_procs,
-            "config": self.config,
         }
+        if full_ui:
+            payload["thieves"] = thieves
+            payload["processes"] = procs
+            payload["networkProcs"] = net_procs
+        return payload
 
     def _emit_metrics(self, include_lists: bool = False):
-        payload = self._collect_state()
+        self._emit_config()
+        payload = self._collect_state(force_full=True)
         if include_lists:
             def _bg_lists():
-                self._send({"type": "startup_list", "items": list_startup_items()})
+                self._send({"type": "startup_list", "items": list_startup_items(refresh_tasks=True)})
                 self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
                 self._emit_network_snapshot()
             threading.Thread(target=_bg_lists, daemon=True).start()
@@ -191,7 +227,8 @@ class SystemHubDaemon:
         tick = 0
         while not self._stop.is_set():
             try:
-                payload = self._collect_state()
+                self._poll_tick = tick
+                payload = self._collect_state(force_full=(tick == 0))
                 metrics = payload["metrics"]
                 gaming_state = payload["gaming"]
 
@@ -210,8 +247,9 @@ class SystemHubDaemon:
                         self._send({"type": "toast", "body": f"Авто-очистка ОЗУ: освобождено {res['freedMb']} МБ"})
 
                 if tick == 0:
+                    self._emit_config()
                     def _init_lists():
-                        self._send({"type": "startup_list", "items": list_startup_items()})
+                        self._send({"type": "startup_list", "items": list_startup_items(refresh_tasks=True)})
                         self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
                         self._emit_network_snapshot()
                         self._send({"type": "av_status", **self.antivirus.get_status()})
@@ -229,7 +267,9 @@ class SystemHubDaemon:
             except Exception:
                 pass
 
-            interval = max(1, min(10, int(self.config.get("pollIntervalSec", 2))))
+            base_interval = max(1, min(10, int(self.config.get("pollIntervalSec", 2))))
+            # Когда окно свёрнуто в трей — редкий энергосберегающий опрос (минимум CPU в играх)
+            interval = base_interval if self._ui_visible else max(base_interval, 4)
             self._poll_trigger.wait(timeout=interval)
             self._poll_trigger.clear()
 
@@ -285,10 +325,12 @@ class SystemHubDaemon:
             self._run_bg(action, _bg)
 
         elif action == "toggle_startup":
+            item_id = cmd.get("id")
+            want_en = bool(cmd.get("enabled"))
             def _bg():
-                res = toggle_startup_item(cmd.get("id"), bool(cmd.get("enabled")))
+                res = toggle_startup_item(item_id, want_en)
+                self._send({"type": "startup_list", "items": list_startup_items(refresh_tasks=str(item_id or "").startswith("TASK:"))})
                 self._send({"type": "action_result", "action": action, **res})
-                self._send({"type": "startup_list", "items": list_startup_items()})
             self._run_bg(action, _bg)
 
         elif action == "delete_startup":
@@ -395,10 +437,10 @@ class SystemHubDaemon:
             en = bool(cmd.get("enabled"))
             def _bg():
                 res = self.tweaks.apply_tweak(tid, en)
+                self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
                 if res.get("ok"):
                     self._send({"type": "toast", "body": "Параметр применён" if en else "Параметр отключён / откачен"})
                 self._send({"type": "action_result", "action": action, **res})
-                self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
             self._run_bg(action, _bg)
 
         elif action == "revert_all_tweaks":
@@ -437,11 +479,19 @@ class SystemHubDaemon:
                 self._send({"type": "apps_list", "items": list_bloat_apps()})
             self._run_bg(action, _bg)
 
+        elif action == "set_ui_visible":
+            self._ui_visible = bool(cmd.get("visible", True))
+            if self._ui_visible:
+                self._poll_trigger.set()
+
         elif action == "set_config":
             patch = cmd.get("config", {})
+            client_rev = cmd.get("clientRev")
             if isinstance(patch, dict):
-                self.config.update(patch)
-                self._save_config()
+                with self._config_lock:
+                    self.config.update(patch)
+                    self._save_config()
+                self._emit_config(client_rev=client_rev)
                 self._poll_trigger.set()
 
         elif action == "add_custom_server":
@@ -450,27 +500,29 @@ class SystemHubDaemon:
             if not host:
                 self._send({"type": "action_result", "action": action, "ok": False, "error": "Укажите IP или домен сервера"})
                 return
-            srv_list = list(self.config.get("customServers") or [])
-            srv_list = [s for s in srv_list if s.get("host") != host]
-            srv_list.append({
-                "id": f"custom_{int(time.time() * 1000) % 1000000}",
-                "name": name or host,
-                "host": host,
-                "region": "Свой сервер",
-                "custom": True,
-            })
-            self.config["customServers"] = srv_list
-            self._save_config()
+            with self._config_lock:
+                srv_list = list(self.config.get("customServers") or [])
+                srv_list = [s for s in srv_list if s.get("host") != host]
+                srv_list.append({
+                    "id": f"custom_{int(time.time() * 1000) % 1000000}",
+                    "name": name or host,
+                    "host": host,
+                    "region": "Свой сервер",
+                    "custom": True,
+                })
+                self.config["customServers"] = srv_list
+                self._save_config()
+            self._emit_config()
             self._send({"type": "toast", "body": f"Сервер добавлен: {name or host}"})
-            self._poll_trigger.set()
 
         elif action == "remove_custom_server":
             sid = cmd.get("id")
-            srv_list = [s for s in (self.config.get("customServers") or []) if s.get("id") != sid and s.get("host") != sid]
-            self.config["customServers"] = srv_list
-            self._save_config()
+            with self._config_lock:
+                srv_list = [s for s in (self.config.get("customServers") or []) if s.get("id") != sid and s.get("host") != sid]
+                self.config["customServers"] = srv_list
+                self._save_config()
+            self._emit_config()
             self._send({"type": "toast", "body": "Свой сервер удалён"})
-            self._poll_trigger.set()
 
         elif action == "ping_servers":
             def _bg():
@@ -669,6 +721,7 @@ class SystemHubDaemon:
                         self._send({"type": "toast", "body": f"Угроз не найдено · есть {res['suspiciousCount']} подозрительных объектов"})
                     else:
                         self._send({"type": "toast", "body": f"Проверка завершена ({res.get('scannedObjects', 0)} объектов) — угроз не найдено"})
+                    gc.collect()
                 except Exception as e:
                     self._send({"type": "action_result", "action": action, "ok": False, "error": str(e)})
             threading.Thread(target=_bg, daemon=True).start()

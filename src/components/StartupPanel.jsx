@@ -6,6 +6,7 @@ import { GlassTooltip } from './GlassTooltip.jsx';
 
 export function StartupPanel({
   items,
+  pendingStartup = {},
   isAdmin,
   refreshing,
   onRefresh,
@@ -82,6 +83,8 @@ export function StartupPanel({
         ) : (
           filtered.map((item) => {
             const needsAdminLock = item.requiresAdmin && !isAdmin;
+            const isBusy = Object.prototype.hasOwnProperty.call(pendingStartup, item.id);
+            const displayChecked = isBusy ? Boolean(pendingStartup[item.id]) : Boolean(item.enabled);
             return (
               <div
                 key={item.id}
@@ -89,7 +92,8 @@ export function StartupPanel({
               >
                 <div className="flex-1 min-w-0">
                   <AppleSwitch
-                    checked={item.enabled}
+                    checked={displayChecked}
+                    disabled={isBusy}
                     onChange={(v) => onToggle(item.id, v, needsAdminLock)}
                     label={
                       <span className="inline-flex items-center gap-1.5 flex-wrap">
@@ -107,6 +111,9 @@ export function StartupPanel({
                           <span className="inline-flex items-center gap-0.5 text-[10px] text-[#FF9500]">
                             <Lock className="w-2.5 h-2.5" /> Админ
                           </span>
+                        )}
+                        {isBusy && (
+                          <span className="text-[10px] text-[#007AFF] font-medium">Применение…</span>
                         )}
                       </span>
                     }

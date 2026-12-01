@@ -13,6 +13,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
 import winreg
@@ -323,10 +324,10 @@ TWEAKS_CATALOG = [
     {
         "id": "tcp_no_heuristics",
         "category": "network",
-        "title": "Выключить TCP Heuristics и ECN (без потери скорости)",
+        "title": "Оптимизация TCP-стека (Timestamps OFF, ECN OFF, RSS ON)",
         "risk": "safe",
         "requiresAdmin": True,
-        "tip": "Фиксирует RSS, отключает эвристику окна TCP и ECN-маркировку, из-за которой некоторые провайдерские роутеры тормозят пакеты.",
+        "tip": "Отключает лишние заголовки RFC 1323 Timestamps (12 байт на каждый пакет) и ECN, фиксируя RSS для более ровного пинга без потери скорости.",
         "steps": [
             {"type": "netsh_tcp"},
         ],
@@ -409,8 +410,8 @@ TWEAKS_CATALOG = [
         "category": "ui",
         "title": "Убрать веб-поиск Bing из меню «Пуск»",
         "risk": "safe",
-        "requiresAdmin": False,
-        "tip": "Поиск в «Пуске» ищет только файлы и программы на ПК без тормозов и рекламы из интернета.",
+        "requiresAdmin": True,
+        "tip": "Поиск в «Пуске» ищет только файлы и программы на ПК без тормозов и рекламы из интернета (политика проводника требует прав администратора).",
         "steps": [
             {"type": "reg", "hive": "HKCU", "path": r"Software\Microsoft\Windows\CurrentVersion\Search", "name": "BingSearchEnabled", "valType": "dword", "on": 0, "off": 1},
             {"type": "reg", "hive": "HKCU", "path": r"Software\Policies\Microsoft\Windows\Explorer", "name": "DisableSearchBoxSuggestions", "valType": "dword", "on": 1, "off": 0},
@@ -443,10 +444,10 @@ TWEAKS_CATALOG = [
         "category": "ui",
         "title": "Скрыть виджеты панели задач",
         "risk": "safe",
-        "requiresAdmin": False,
-        "tip": "Убирает левую кнопку погоды/новостей с панели задач и снижает фоновую загрузку WebView2.",
+        "requiresAdmin": True,
+        "tip": "Отключает панель виджетов погоды/новостей официальной политикой Windows (AllowNewsAndInterests = 0, работает даже с защитой UCPD в Win11 24H2) и снижает загрузку WebView2.",
         "steps": [
-            {"type": "reg", "hive": "HKCU", "path": r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "name": "TaskbarDa", "valType": "dword", "on": 0, "off": 1},
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Policies\Microsoft\Dsh", "name": "AllowNewsAndInterests", "valType": "dword", "on": 0, "off": None},
         ],
     },
     # === СИСТЕМА И ФОН ===
@@ -503,6 +504,7 @@ class TweaksEngine:
     )
 
     def __init__(self, data_dir: str):
+        self._lock = threading.Lock()
         self._backup_path = os.path.join(data_dir, "tweaks-backup.json")
         self._backups = self._load_backups()
         self._net_flags_cache = {"rscDisabled": False, "tcpTuned": False, "qosOk": False}
@@ -595,11 +597,13 @@ class TweaksEngine:
             cmds.append(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", sub_guid, setting_guid, str(int(dc_val))])
         cmds.append(["powercfg", "/setactive", "SCHEME_CURRENT"])
         for c in cmds:
-            r = subprocess.run(c, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+            r = subprocess.run(c, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
             if r.returncode != 0:
-                err = (_decode_out(r.stderr) + " " + _decode_out(r.stdout)).lower()
-                if any(w in err for w in ("access", "permission", "отказано", "администратор", "0x5")):
+                err_txt = (_decode_out(r.stderr) + " " + _decode_out(r.stdout)).strip()
+                low = err_txt.lower()
+                if any(w in low for w in ("access", "permission", "отказано", "администратор", "0x5")):
                     raise PermissionError("Нужны права администратора для изменения параметра питания")
+                raise RuntimeError(err_txt or f"Не удалось изменить параметр питания (код {r.returncode})")
 
     @staticmethod
     def _apply_mouse_spi(raw_on: bool, thresh1: int = 6, thresh2: int = 10, speed: int = 1):
@@ -671,24 +675,18 @@ class TweaksEngine:
         tcp_tuned = False
         qos_ok = False
         try:
-            out = self._run_ps(
-                "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 InterfaceIndex; "
-                "if ($r) { $ad = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; "
-                "$rsc = Get-NetAdapterRsc -Name $ad.Name -ErrorAction SilentlyContinue; "
-                "if ($rsc -and -not $rsc.IPv4Enabled) { 'RSC_OFF' } }",
-                timeout=6,
-            )
-            rsc_disabled = "RSC_OFF" in out
-        except Exception:
-            pass
-        try:
-            h_res = subprocess.run(["netsh", "int", "tcp", "show", "heuristics"], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+            # Один быстрый вызов netsh (~25 мс) вместо тяжёлого PowerShell: работает и при VPN, и при переподключении Wi-Fi
             g_res = subprocess.run(["netsh", "int", "tcp", "show", "global"], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
-            h_txt = _decode_out(h_res.stdout).lower()
             g_txt = _decode_out(g_res.stdout).lower()
-            m_heur = re.search(r"window scaling heuristics\s*:\s*([^\r\n]+)", h_txt)
-            m_heur_ru = re.search(r"эвристика масштабирования окон\s*:\s*([^\r\n]+)", h_txt)
-            heur_val = ((m_heur or m_heur_ru).group(1) if (m_heur or m_heur_ru) else "").strip()
+
+            m_rsc = re.search(r"receive segment coalescing state\s*:\s*([^\r\n]+)", g_txt)
+            m_rsc_ru = re.search(r"состояние объедин\S*\s+сегментов при[её]ма\s*:\s*([^\r\n]+)", g_txt)
+            rsc_val = ((m_rsc or m_rsc_ru).group(1) if (m_rsc or m_rsc_ru) else "").strip()
+            rsc_disabled = ("disabled" in rsc_val) or ("отключ" in rsc_val)
+
+            m_ts = re.search(r"rfc 1323 timestamps\s*:\s*([^\r\n]+)", g_txt)
+            m_ts_ru = re.search(r"метки времени rfc 1323\s*:\s*([^\r\n]+)", g_txt)
+            ts_val = ((m_ts or m_ts_ru).group(1) if (m_ts or m_ts_ru) else "").strip()
 
             m_ecn = re.search(r"ecn capability\s*:\s*([^\r\n]+)", g_txt)
             m_ecn_ru = re.search(r"(?:возможность|мощность)\s+ecn\s*:\s*([^\r\n]+)", g_txt)
@@ -698,10 +696,10 @@ class TweaksEngine:
             m_rss_ru = re.search(r"состояние масштабирования на стороне при[её]ма\s*:\s*([^\r\n]+)", g_txt)
             rss_val = ((m_rss or m_rss_ru).group(1) if (m_rss or m_rss_ru) else "").strip()
 
-            h_off = ("disabled" in heur_val) or ("отключ" in heur_val)
+            ts_off = ("disabled" in ts_val) or ("отключ" in ts_val)
             ecn_off = ("disabled" in ecn_val) or ("отключ" in ecn_val)
             rss_on = ("enabled" in rss_val) or ("включ" in rss_val)
-            tcp_tuned = bool(h_off and ecn_off and rss_on)
+            tcp_tuned = bool(ts_off and ecn_off and rss_on)
         except Exception:
             pass
         try:
@@ -803,7 +801,14 @@ class TweaksEngine:
             timeout=6,
         )
         if res.returncode != 0:
-            raise PermissionError(_decode_out(res.stderr) or _decode_out(res.stdout) or "sc failed")
+            err_txt = (_decode_out(res.stderr) + " " + _decode_out(res.stdout)).strip()
+            low = err_txt.lower()
+            if res.returncode == 1060 or "1060" in low:
+                # Служба отсутствует в данной редакции Windows
+                return
+            if res.returncode == 5 or any(w in low for w in ("access", "отказано", "администратор", "5:")):
+                raise PermissionError(err_txt or "Требуются права администратора")
+            raise RuntimeError(err_txt or f"Не удалось изменить службу {svc_name} (код {res.returncode})")
         if sc_mode == "disabled":
             subprocess.run(["sc", "stop", svc_name], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=6)
         elif sc_mode == "auto":
@@ -818,34 +823,34 @@ class TweaksEngine:
         except Exception:
             return ""
 
-    def _is_tweak_active(self, tweak: dict) -> bool:
-        steps = tweak.get("steps", [])
-        if not steps:
-            return False
-        s0 = steps[0]
-        if s0["type"] == "reg":
-            exists, val, _ = self._read_reg(s0["hive"], s0["path"], s0["name"])
-            target = s0["on"]
-            if target == "" and s0["name"] == "":
+    def _is_step_active(self, st: dict) -> bool:
+        t = st["type"]
+        if t == "reg":
+            exists, val, _ = self._read_reg(st["hive"], st["path"], st["name"])
+            target = st["on"]
+            if target == "" and st["name"] == "":
                 return exists
-            reg_ok = exists and str(val) == str(target)
-            if not reg_ok:
-                return False
-            if len(steps) > 1 and steps[1]["type"] == "qos_gaming":
-                ex_q, _, _ = self._read_reg("HKLM", rf"{self.QOS_POLICY_PATH}\SystemHub-UDP-cs2.exe", "DSCP Value")
-                return ex_q
+            return exists and str(val) == str(target)
+        if t == "mouse_spi":
             return True
-        if s0["type"] == "service":
-            return self._read_service_start(s0["name"]) == s0["on"]
-        if s0["type"] == "power":
+        if t == "service":
+            # Если службы нет на ПК (редкие сборки Win11), не считаем её блокирующей
+            ex, _, _ = self._read_reg("HKLM", rf"SYSTEM\CurrentControlSet\Services\{st['name']}", "Start")
+            if not ex:
+                return True
+            return self._read_service_start(st["name"]) == st["on"]
+        if t == "qos_gaming":
+            ex_q, val_q, _ = self._read_reg("HKLM", rf"{self.QOS_POLICY_PATH}\SystemHub-UDP-cs2.exe", "DSCP Value")
+            return bool(ex_q and str(val_q) == "46")
+        if t == "power":
             active = self._get_active_power_guid()
             overlay = self._get_overlay_uuid()
             return (GUID_ULTIMATE in active) or (GUID_HIGH_PERF in active) or (overlay == GUID_OVERLAY_BEST_PERF)
-        if s0["type"] == "power_param":
+        if t == "power_param":
             self._refresh_power_params_cache()
-            ac, _ = self._power_param_cache.get(f"{s0['sub']}:{s0['setting']}", (None, None))
-            return ac is not None and int(ac) == int(s0["on"])
-        if s0["type"] == "nic_nagle":
+            ac, _ = self._power_param_cache.get(f"{st['sub']}:{st['setting']}", (None, None))
+            return ac is not None and int(ac) == int(st["on"])
+        if t == "nic_nagle":
             guids = self._list_active_tcp_guids()
             if not guids:
                 return False
@@ -855,7 +860,7 @@ class TweaksEngine:
                 if not (ex1 and int(v1) == 1 and ex2 and int(v2) == 1):
                     return False
             return True
-        if s0["type"] == "nic_power":
+        if t == "nic_power":
             subs = self._find_active_nic_subkeys()
             if not subs:
                 return False
@@ -864,13 +869,20 @@ class TweaksEngine:
                 if not (ex and int(val) == 24):
                     return False
             return True
-        if s0["type"] == "nic_rsc":
+        if t == "nic_rsc":
             self._refresh_net_flags_cache()
             return self._net_flags_cache.get("rscDisabled", False)
-        if s0["type"] == "netsh_tcp":
+        if t == "netsh_tcp":
             self._refresh_net_flags_cache()
             return self._net_flags_cache.get("tcpTuned", False)
         return False
+
+    def _is_tweak_active(self, tweak: dict) -> bool:
+        steps = tweak.get("steps", [])
+        if not steps:
+            return False
+        # Проверяем ВСЕ ключевые шаги, чтобы полуприменённый твик не врал «Включено»
+        return all(self._is_step_active(st) for st in steps)
 
     def _snapshot_step(self, st: dict) -> dict:
         t = st["type"]
@@ -916,6 +928,44 @@ class TweaksEngine:
             return {"type": "netsh_tcp", "wasTuned": self._net_flags_cache.get("tcpTuned", False)}
         return {"type": t}
 
+    def _write_qos_policies_reg(self, apps: list, enable: bool):
+        """Записывает или удаляет официальные политики QoS DSCP 46 напрямую в реестре (работает на Home и Pro)."""
+        if enable:
+            for app in apps:
+                sub = rf"{self.QOS_POLICY_PATH}\SystemHub-UDP-{app}"
+                with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, sub, 0, winreg.KEY_SET_VALUE) as k:
+                    winreg.SetValueEx(k, "Version", 0, winreg.REG_SZ, "1.0")
+                    winreg.SetValueEx(k, "Application Name", 0, winreg.REG_SZ, app)
+                    winreg.SetValueEx(k, "Protocol", 0, winreg.REG_SZ, "UDP")
+                    winreg.SetValueEx(k, "Local Port", 0, winreg.REG_SZ, "*")
+                    winreg.SetValueEx(k, "Local IP", 0, winreg.REG_SZ, "*")
+                    winreg.SetValueEx(k, "Local IP Prefix Length", 0, winreg.REG_SZ, "*")
+                    winreg.SetValueEx(k, "Remote Port", 0, winreg.REG_SZ, "*")
+                    winreg.SetValueEx(k, "Remote IP", 0, winreg.REG_SZ, "*")
+                    winreg.SetValueEx(k, "Remote IP Prefix Length", 0, winreg.REG_SZ, "*")
+                    winreg.SetValueEx(k, "DSCP Value", 0, winreg.REG_SZ, "46")
+                    winreg.SetValueEx(k, "Throttle Rate", 0, winreg.REG_SZ, "-1")
+        else:
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, self.QOS_POLICY_PATH, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+                    to_del = []
+                    i = 0
+                    while True:
+                        try:
+                            name = winreg.EnumKey(k, i)
+                            i += 1
+                            if name.startswith("SystemHub-UDP-"):
+                                to_del.append(name)
+                        except OSError:
+                            break
+                    for name in to_del:
+                        try:
+                            winreg.DeleteKey(k, name)
+                        except OSError:
+                            pass
+            except FileNotFoundError:
+                pass
+
     def _apply_step(self, st: dict, enable: bool):
         t = st["type"]
         if t == "reg":
@@ -940,75 +990,118 @@ class TweaksEngine:
                     raise RuntimeError("Не удалось переключить схему или Overlay питания Windows")
             else:
                 self._set_overlay_uuid(GUID_OVERLAY_ZERO)
-                if not self._is_s0_standby():
+                act = self._get_active_power_guid()
+                if (GUID_ULTIMATE in act) or (GUID_HIGH_PERF in act) or (not self._is_s0_standby()):
                     subprocess.run(["powercfg", "/setactive", GUID_BALANCED], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
         elif t == "power_param":
             val = st["on"] if enable else st["off"]
             self._apply_power_param(st["sub"], st["setting"], val, val if st.get("dc") else None)
             self._refresh_power_params_cache(force=True)
         elif t == "nic_nagle":
-            for g in self._list_active_tcp_guids():
+            guids = self._list_active_tcp_guids()
+            if not guids:
+                raise RuntimeError("Активные сетевые интерфейсы не найдены")
+            for g in guids:
                 path = rf"{self.TCP_IFACES_PATH}\{g}"
                 v = 1 if enable else None
                 self._write_reg("HKLM", path, "TCPNoDelay", "dword", v)
                 self._write_reg("HKLM", path, "TcpAckFrequency", "dword", v)
         elif t == "qos_gaming":
-            apps_lit = ",".join(f"'{a}'" for a in st["apps"])
-            if enable:
-                ps = (
-                    "Remove-NetQosPolicy -Name 'SystemHub-UDP-*' -Confirm:$false -ErrorAction SilentlyContinue; "
-                    f"foreach ($a in @({apps_lit})) {{ "
-                    "New-NetQosPolicy -Name ('SystemHub-UDP-' + $a) -AppPathNameMatchCondition $a -IPProtocolMatchCondition UDP -DSCPAction 46 -ErrorAction Stop | Out-Null }"
-                )
-            else:
-                ps = "Remove-NetQosPolicy -Name 'SystemHub-UDP-*' -Confirm:$false -ErrorAction SilentlyContinue"
-            self._run_ps(ps, timeout=12)
+            apps = st.get("apps") or ["cs2.exe", "valorant-win64-shipping.exe", "dota2.exe", "r5apex.exe", "tslgame.exe", "deadlock.exe", "discord.exe"]
+            # Сначала гарантированно пишем/чистим официальный ключ политик QoS (сразу ловит PermissionError без админа)
+            self._write_qos_policies_reg(apps, enable)
+            # Дополнительно уведомляем стек NetQos (best-effort, чтобы не падать на Windows Home)
+            apps_lit = ",".join(f"'{a}'" for a in apps)
+            try:
+                if enable:
+                    ps = (
+                        "try { Remove-NetQosPolicy -Name 'SystemHub-UDP-*' -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue; "
+                        f"foreach ($a in @({apps_lit})) {{ "
+                        "New-NetQosPolicy -Name ('SystemHub-UDP-' + $a) -PolicyStore ActiveStore -AppPathNameMatchCondition $a -IPProtocolMatchCondition UDP -DSCPAction 46 -ErrorAction SilentlyContinue | Out-Null } } catch {}"
+                    )
+                else:
+                    ps = "try { Remove-NetQosPolicy -Name 'SystemHub-UDP-*' -Confirm:$false -ErrorAction SilentlyContinue; Remove-NetQosPolicy -Name 'SystemHub-UDP-*' -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue } catch {}"
+                self._run_ps(ps, timeout=10)
+            except Exception:
+                pass
             self._refresh_net_flags_cache(force=True)
         elif t == "nic_power":
-            for s in self._find_active_nic_subkeys():
-                self._write_reg("HKLM", s["subkey"], "PnPCapabilities", "dword", 24 if enable else 0)
+            subs = self._find_active_nic_subkeys()
+            if not subs:
+                raise RuntimeError("Сетевой адаптер не найден в реестре")
+            # Проверяем права записью первого ключа до запуска PowerShell
+            target_pnp = 24 if enable else 0
+            for s in subs:
+                self._write_reg("HKLM", s["subkey"], "PnPCapabilities", "dword", target_pnp)
             kw_list = ",".join(f"'{k}'" for k in self.NIC_ADV_DISABLE_KEYS)
-            if enable:
-                ps = (
-                    "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 InterfaceIndex; "
-                    "if ($r) { $ad = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; "
-                    "if ($ad) { Disable-NetAdapterPowerManagement -Name $ad.Name -ErrorAction SilentlyContinue; "
-                    f"foreach ($kw in @({kw_list})) {{ "
-                    "$p = Get-NetAdapterAdvancedProperty -Name $ad.Name -RegistryKeyword $kw -ErrorAction SilentlyContinue; "
-                    "if ($p) { Set-NetAdapterAdvancedProperty -Name $ad.Name -RegistryKeyword $kw -RegistryValue 0 -ErrorAction SilentlyContinue } } } }"
-                )
-            else:
-                ps = (
-                    "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 InterfaceIndex; "
-                    "if ($r) { $ad = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; "
-                    "if ($ad) { Enable-NetAdapterPowerManagement -Name $ad.Name -ErrorAction SilentlyContinue; "
-                    "Set-NetAdapterAdvancedProperty -Name $ad.Name -RegistryKeyword '*InterruptModeration' -RegistryValue 1 -ErrorAction SilentlyContinue } }"
-                )
-            self._run_ps(ps, timeout=10)
+            try:
+                if enable:
+                    ps = (
+                        "try { $r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 InterfaceIndex; "
+                        "if ($r) { $ad = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; "
+                        "if ($ad) { Disable-NetAdapterPowerManagement -Name $ad.Name -ErrorAction SilentlyContinue; "
+                        f"foreach ($kw in @({kw_list})) {{ "
+                        "$p = Get-NetAdapterAdvancedProperty -Name $ad.Name -RegistryKeyword $kw -ErrorAction SilentlyContinue; "
+                        "if ($p) { Set-NetAdapterAdvancedProperty -Name $ad.Name -RegistryKeyword $kw -RegistryValue 0 -ErrorAction SilentlyContinue } } } } } catch {}"
+                    )
+                else:
+                    ps = (
+                        "try { $r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 InterfaceIndex; "
+                        "if ($r) { $ad = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; "
+                        "if ($ad) { Enable-NetAdapterPowerManagement -Name $ad.Name -ErrorAction SilentlyContinue; "
+                        "$p = Get-NetAdapterAdvancedProperty -Name $ad.Name -RegistryKeyword '*InterruptModeration' -ErrorAction SilentlyContinue; "
+                        "if ($p) { Set-NetAdapterAdvancedProperty -Name $ad.Name -RegistryKeyword '*InterruptModeration' -RegistryValue 1 -ErrorAction SilentlyContinue } } } } catch {}"
+                    )
+                self._run_ps(ps, timeout=8)
+            except Exception:
+                pass
+            # Фиксируем PnPCapabilities повторно ПОСЛЕ PowerShell, чтобы драйвер не откатил значение обратно
+            for s in subs:
+                self._write_reg("HKLM", s["subkey"], "PnPCapabilities", "dword", target_pnp)
         elif t == "nic_rsc":
-            verb = "Disable-NetAdapterRsc" if enable else "Enable-NetAdapterRsc"
-            ps = (
-                "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 InterfaceIndex; "
-                f"if ($r) {{ $ad = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; if ($ad) {{ {verb} -Name $ad.Name -ErrorAction Stop }} }}"
+            # Глобальное отключение/включение RSC в стеке TCP/IP Windows (работает на Wi-Fi и LAN без обрыва маршрута)
+            state_arg = "rsc=disabled" if enable else "rsc=enabled"
+            r = subprocess.run(
+                ["netsh", "int", "tcp", "set", "global", state_arg],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=6,
             )
-            self._run_ps(ps, timeout=10)
+            if r.returncode != 0:
+                err_txt = (_decode_out(r.stderr) + " " + _decode_out(r.stdout)).strip()
+                low = err_txt.lower()
+                if any(w in low for w in ("elevation", "access", "администратор", "отказано", "повышен")):
+                    raise PermissionError(err_txt or "Требуются права администратора")
+                raise RuntimeError(err_txt or "Не удалось переключить RSC")
+            # Дополнительно пробуем переключить RSC на физическом адаптере (best-effort)
+            verb = "Disable-NetAdapterRsc" if enable else "Enable-NetAdapterRsc"
+            try:
+                ps = (
+                    "try { Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up' | "
+                    f"ForEach-Object {{ {verb} -Name $_.Name -ErrorAction SilentlyContinue }} }} catch {{}}"
+                )
+                self._run_ps(ps, timeout=8)
+            except Exception:
+                pass
             self._refresh_net_flags_cache(force=True)
         elif t == "netsh_tcp":
+            # В Windows 11 netsh heuristics больше не действует — переключаем реальные рабочие параметры TCP-стека
             if enable:
                 cmds = [
-                    ["netsh", "int", "tcp", "set", "heuristics", "disabled"],
-                    ["netsh", "int", "tcp", "set", "global", "ecncapability=disabled", "rss=enabled"],
+                    ["netsh", "int", "tcp", "set", "global", "timestamps=disabled", "ecncapability=disabled", "rss=enabled"],
                 ]
             else:
                 cmds = [
-                    ["netsh", "int", "tcp", "set", "heuristics", "enabled"],
+                    ["netsh", "int", "tcp", "set", "global", "timestamps=default", "ecncapability=default", "rss=default"],
                 ]
             for c in cmds:
                 r = subprocess.run(c, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=6)
                 if r.returncode != 0:
-                    err = (_decode_out(r.stderr) + " " + _decode_out(r.stdout)).lower()
-                    if "elevation" in err or "access" in err or "администратор" in err or "отказано" in err:
-                        raise PermissionError(_decode_out(r.stderr) or _decode_out(r.stdout) or "Требуются права администратора")
+                    err_txt = (_decode_out(r.stderr) + " " + _decode_out(r.stdout)).strip()
+                    low = err_txt.lower()
+                    if any(w in low for w in ("elevation", "access", "администратор", "отказано", "повышен")):
+                        raise PermissionError(err_txt or "Требуются права администратора")
+                    raise RuntimeError(err_txt or "Не удалось изменить параметры TCP")
             self._refresh_net_flags_cache(force=True)
 
     def _revert_step(self, b: dict):
@@ -1036,7 +1129,6 @@ class TweaksEngine:
         elif t == "nic_power":
             for s in b.get("subs", []):
                 self._write_reg("HKLM", s["subkey"], "PnPCapabilities", "dword", s["value"] if s["existed"] else None)
-            self._apply_step({"type": "nic_power"}, False)
         elif t == "nic_rsc":
             self._apply_step({"type": "nic_rsc"}, False)
         elif t == "netsh_tcp":
@@ -1061,41 +1153,88 @@ class TweaksEngine:
     def apply_tweak(self, tweak_id: str, enable: bool) -> dict:
         tweak = next((t for t in TWEAKS_CATALOG if t["id"] == tweak_id), None)
         if not tweak:
-            return {"ok": False, "error": "Твик не найден"}
+            return {"ok": False, "id": tweak_id, "error": "Твик не найден"}
 
-        snap = None
-        if enable and tweak_id not in self._backups:
-            snap = [self._snapshot_step(st) for st in tweak["steps"]]
+        with self._lock:
+            was_active = self._is_tweak_active(tweak)
+            snap = None
+            # Сохраняем бэкап только если твик ещё не был активен (чтобы откат не возвращал состояние ON)
+            if enable and tweak_id not in self._backups and not was_active:
+                snap = [self._snapshot_step(st) for st in tweak["steps"]]
 
-        try:
-            if not enable and tweak_id in self._backups:
-                for b in self._backups[tweak_id]:
-                    self._revert_step(b)
-                del self._backups[tweak_id]
-                self._save_backups()
-                return {"ok": True, "reverted": True}
+            try:
+                if not enable:
+                    reverted = False
+                    if tweak_id in self._backups:
+                        for b in self._backups[tweak_id]:
+                            self._revert_step(b)
+                        del self._backups[tweak_id]
+                        self._save_backups()
+                        reverted = True
+                    # Если после отката бэкапа параметр всё ещё ON (например, был включён до SystemHub) — выключаем принудительно
+                    if self._is_tweak_active(tweak):
+                        for st in tweak["steps"]:
+                            self._apply_step(st, False)
+                    actual = self._is_tweak_active(tweak)
+                    if actual:
+                        return {
+                            "ok": False,
+                            "id": tweak_id,
+                            "enabled": True,
+                            "error": f"Windows не дала отключить «{tweak['title']}» (возможно, параметр удерживается драйвером или политикой)",
+                        }
+                    return {"ok": True, "id": tweak_id, "enabled": False, "reverted": reverted}
 
-            for st in tweak["steps"]:
-                self._apply_step(st, enable)
+                # Включение твика: при частичной ошибке откатываем уже применённые шаги
+                applied_steps = []
+                try:
+                    for idx, st in enumerate(tweak["steps"]):
+                        self._apply_step(st, True)
+                        applied_steps.append(idx)
+                except Exception:
+                    if snap:
+                        for idx in reversed(applied_steps):
+                            try:
+                                self._revert_step(snap[idx])
+                            except Exception:
+                                pass
+                    raise
 
-            if snap is not None:
-                self._backups[tweak_id] = snap
-                self._save_backups()
-            return {"ok": True}
-        except PermissionError:
-            return {"ok": False, "needsAdmin": True, "error": "Для системного твика нужны права администратора"}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
+                actual = self._is_tweak_active(tweak)
+                if not actual:
+                    return {
+                        "ok": False,
+                        "id": tweak_id,
+                        "enabled": False,
+                        "error": f"Windows не применила «{tweak['title']}» (возможно, настройка ограничена драйвером или схемой питания)",
+                    }
+
+                if snap is not None:
+                    self._backups[tweak_id] = snap
+                    self._save_backups()
+                return {"ok": True, "id": tweak_id, "enabled": True}
+            except PermissionError:
+                return {"ok": False, "id": tweak_id, "needsAdmin": True, "error": "Для системного твика нужны права администратора"}
+            except Exception as e:
+                return {"ok": False, "id": tweak_id, "error": str(e)}
 
     def revert_all(self) -> dict:
         reverted = 0
         errors = []
-        for tid in list(self._backups.keys()):
-            r = self.apply_tweak(tid, False)
-            if r.get("ok"):
-                reverted += 1
-            else:
-                errors.append(r.get("error"))
+        with self._lock:
+            for tid in list(self._backups.keys()):
+                try:
+                    for b in self._backups[tid]:
+                        self._revert_step(b)
+                    del self._backups[tid]
+                    reverted += 1
+                except PermissionError:
+                    errors.append("Для отката части системных твиков нужны права администратора")
+                except Exception as e:
+                    errors.append(str(e))
+            self._save_backups()
+            self._refresh_net_flags_cache(force=True)
+            self._refresh_power_params_cache(force=True)
         return {"ok": len(errors) == 0, "reverted": reverted, "needsAdmin": any(e and "администратор" in e for e in errors)}
 
     @staticmethod

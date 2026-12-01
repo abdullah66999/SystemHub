@@ -13,7 +13,7 @@ const CATEGORIES = [
   { id: 'system', label: 'Система' },
 ];
 
-export function TweaksPanel({ tweaks, isAdmin, pendingTweakId, onApplyTweak, onRevertAll, onRelaunchAdmin }) {
+export function TweaksPanel({ tweaks, isAdmin, pendingTweaks = {}, onApplyTweak, onRevertAll, onRelaunchAdmin }) {
   const [cat, setCat] = useState('all');
   const [confirmRevert, setConfirmRevert] = useState(false);
 
@@ -80,7 +80,8 @@ export function TweaksPanel({ tweaks, isAdmin, pendingTweakId, onApplyTweak, onR
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {visible.map((t) => {
           const needsAdminLock = t.requiresAdmin && !isAdmin;
-          const isBusy = pendingTweakId === t.id;
+          const isBusy = Object.prototype.hasOwnProperty.call(pendingTweaks, t.id);
+          const displayChecked = isBusy ? Boolean(pendingTweaks[t.id]) : Boolean(t.enabled);
           return (
             <div key={t.id} className="liquid-glass rounded-[24px] p-4 flex flex-col justify-between gap-2.5">
               <div className="flex items-start justify-between gap-2">
@@ -122,9 +123,10 @@ export function TweaksPanel({ tweaks, isAdmin, pendingTweakId, onApplyTweak, onR
                     type="checkbox"
                     role="switch"
                     aria-label={t.title}
-                    checked={Boolean(t.enabled)}
+                    checked={displayChecked}
+                    disabled={isBusy}
                     onChange={(e) => onApplyTweak(t.id, e.target.checked, needsAdminLock)}
-                    className={needsAdminLock ? 'opacity-65 cursor-pointer' : 'cursor-pointer'}
+                    className={isBusy ? 'opacity-65 cursor-wait' : needsAdminLock ? 'opacity-65 cursor-pointer' : 'cursor-pointer'}
                     {...{ switch: '' }}
                   />
                 </div>

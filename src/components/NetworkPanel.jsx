@@ -118,7 +118,7 @@ export function NetworkPanel({
   bufferbloat,
   bufferbloating,
   tweaks,
-  pendingTweakId,
+  pendingTweaks = {},
   config,
   isAdmin,
   busyAction,
@@ -791,7 +791,8 @@ export function NetworkPanel({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
           {networkTweaks.map((t) => {
             const needsAdminLock = t.requiresAdmin && !isAdmin;
-            const isBusy = pendingTweakId === t.id;
+            const isBusy = Object.prototype.hasOwnProperty.call(pendingTweaks, t.id);
+            const displayChecked = isBusy ? Boolean(pendingTweaks[t.id]) : Boolean(t.enabled);
             return (
               <div key={t.id} className="rounded-2xl bg-[var(--glass-subtle)] px-4 py-3 flex items-center justify-between gap-3">
                 <div className="min-w-0 flex flex-col gap-0.5">
@@ -816,9 +817,10 @@ export function NetworkPanel({
                   type="checkbox"
                   role="switch"
                   aria-label={t.title}
-                  checked={Boolean(t.enabled)}
+                  checked={displayChecked}
+                  disabled={isBusy}
                   onChange={(e) => onApplyTweak(t.id, e.target.checked, needsAdminLock)}
-                  className={needsAdminLock ? 'opacity-65 cursor-pointer' : 'cursor-pointer'}
+                  className={isBusy ? 'opacity-65 cursor-wait' : needsAdminLock ? 'opacity-65 cursor-pointer' : 'cursor-pointer'}
                   {...{ switch: '' }}
                 />
               </div>

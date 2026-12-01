@@ -19,6 +19,7 @@ PROTECTED_PROCESSES = {
     "system idle process",
     "registry",
     "memcompression",
+    "memory compression",
     "smss.exe",
     "csrss.exe",
     "wininit.exe",
@@ -49,11 +50,125 @@ PROTECTED_PROCESSES = {
 }
 
 
+_IS_ADMIN_CACHED = None
+
+
 def is_admin() -> bool:
+    global _IS_ADMIN_CACHED
+    if _IS_ADMIN_CACHED is not None:
+        return _IS_ADMIN_CACHED
     try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        _IS_ADMIN_CACHED = bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
-        return False
+        _IS_ADMIN_CACHED = False
+    return _IS_ADMIN_CACHED
+
+
+# Нативные структуры NtQuerySystemInformation(SystemProcessInformation=5) для мгновенного снимка всех процессов (~15 мс вместо 3000 мс psutil)
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.USHORT),
+        ("MaximumLength", wintypes.USHORT),
+        ("Buffer", ctypes.c_void_p),
+    ]
+
+
+class _SYSTEM_PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("NextEntryOffset", wintypes.ULONG),
+        ("NumberOfThreads", wintypes.ULONG),
+        ("WorkingSetPrivateSize", ctypes.c_int64),
+        ("HardFaultCount", wintypes.ULONG),
+        ("NumberOfThreadsHighWatermark", wintypes.ULONG),
+        ("CycleTime", ctypes.c_uint64),
+        ("CreateTime", ctypes.c_int64),
+        ("UserTime", ctypes.c_int64),
+        ("KernelTime", ctypes.c_int64),
+        ("ImageName", _UNICODE_STRING),
+        ("BasePriority", ctypes.c_long),
+        ("UniqueProcessId", ctypes.c_void_p),
+        ("InheritedFromUniqueProcessId", ctypes.c_void_p),
+        ("HandleCount", wintypes.ULONG),
+        ("SessionId", wintypes.ULONG),
+        ("UniqueProcessKey", ctypes.c_size_t),
+        ("PeakVirtualSize", ctypes.c_size_t),
+        ("VirtualSize", ctypes.c_size_t),
+        ("PageFaultCount", wintypes.ULONG),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivatePageCount", ctypes.c_size_t),
+    ]
+
+
+_NTDLL_PROC = None
+_PROC_BUF_SIZE = 768 * 1024
+
+
+def snapshot_all_processes() -> list:
+    """Единым системным вызовом ядра Windows возвращает [(pid, name, rss_bytes, cpu_100ns), ...] за ~15–25 мс."""
+    global _NTDLL_PROC, _PROC_BUF_SIZE
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        try:
+            if _NTDLL_PROC is None:
+                dll = ctypes.WinDLL("ntdll")
+                dll.NtQuerySystemInformation.argtypes = [
+                    wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)
+                ]
+                dll.NtQuerySystemInformation.restype = wintypes.ULONG
+                _NTDLL_PROC = dll
+
+            size = _PROC_BUF_SIZE
+            ret_len = wintypes.ULONG(0)
+            buf = None
+            for _ in range(6):
+                buf = (ctypes.c_byte * size)()
+                status = _NTDLL_PROC.NtQuerySystemInformation(5, buf, size, ctypes.byref(ret_len))
+                if status == 0:
+                    _PROC_BUF_SIZE = max(512 * 1024, min(size, ret_len.value + 131072))
+                    break
+                if status == 0xC0000004:  # STATUS_INFO_LENGTH_MISMATCH
+                    size = max(size * 2, ret_len.value + 131072)
+                    continue
+                buf = None
+                break
+
+            if buf is not None:
+                base_addr = ctypes.addressof(buf)
+                offset = 0
+                out = []
+                while True:
+                    spi = _SYSTEM_PROCESS_INFORMATION.from_address(base_addr + offset)
+                    pid = int(spi.UniqueProcessId or 0)
+                    if spi.ImageName.Buffer and spi.ImageName.Length:
+                        name = ctypes.wstring_at(spi.ImageName.Buffer, spi.ImageName.Length // 2)
+                    else:
+                        name = "System Idle Process" if pid == 0 else "System"
+                    rss = int(spi.WorkingSetSize)
+                    cpu_100ns = int(spi.UserTime) + int(spi.KernelTime)
+                    out.append((pid, name, rss, cpu_100ns))
+                    if spi.NextEntryOffset == 0:
+                        break
+                    offset += spi.NextEntryOffset
+                return out
+        except Exception:
+            pass
+
+    # Фолбэк на psutil (если вдруг 32-бит Python)
+    out = []
+    for proc in psutil.process_iter(["pid", "name", "memory_info"]):
+        try:
+            info = proc.info
+            mi = info.get("memory_info")
+            out.append((info.get("pid") or 0, info.get("name") or "", mi.rss if mi else 0, 0))
+        except Exception:
+            continue
+    return out
 
 
 def _enable_privilege(priv_name: str) -> bool:
@@ -405,10 +520,19 @@ class SystemMonitor:
         self._last_disk = psutil.disk_io_counters()
         self._last_ts = time.monotonic()
         self._sensors = _HardwareSensors()
+        self._disks_cache = []
+        self._disks_ts = 0.0
+        self._cpu_cores_phys = psutil.cpu_count(logical=False) or psutil.cpu_count()
+        self._cpu_cores_log = max(1, psutil.cpu_count(logical=True) or 1)
+        self._prev_proc_cpu = {}
+        self._prev_proc_ts = time.monotonic()
         # Первый холостой вызов для инициализации счётчиков CPU
         psutil.cpu_percent(interval=None)
 
-    def get_metrics(self) -> dict:
+    def snapshot_processes(self) -> list:
+        return snapshot_all_processes()
+
+    def get_metrics(self, process_count: int = None) -> dict:
         now = time.monotonic()
         dt = max(0.2, now - self._last_ts)
 
@@ -430,21 +554,25 @@ class SystemMonitor:
         self._last_disk = disk_now
         self._last_ts = now
 
-        disks = []
-        for part in psutil.disk_partitions(all=False):
-            if "cdrom" in (part.opts or "").lower() or not part.fstype:
-                continue
-            try:
-                usage = psutil.disk_usage(part.mountpoint)
-                disks.append({
-                    "mount": part.mountpoint.rstrip("\\"),
-                    "totalGb": round(usage.total / (1024 ** 3), 1),
-                    "usedGb": round(usage.used / (1024 ** 3), 1),
-                    "freeGb": round(usage.free / (1024 ** 3), 1),
-                    "percent": round(usage.percent, 1),
-                })
-            except Exception:
-                continue
+        # Кэшируем объём разделов на 10с — диски не меняются каждые 2с
+        if not self._disks_cache or (now - self._disks_ts) >= 10.0:
+            disks = []
+            for part in psutil.disk_partitions(all=False):
+                if "cdrom" in (part.opts or "").lower() or not part.fstype:
+                    continue
+                try:
+                    usage = psutil.disk_usage(part.mountpoint)
+                    disks.append({
+                        "mount": part.mountpoint.rstrip("\\"),
+                        "totalGb": round(usage.total / (1024 ** 3), 1),
+                        "usedGb": round(usage.used / (1024 ** 3), 1),
+                        "freeGb": round(usage.free / (1024 ** 3), 1),
+                        "percent": round(usage.percent, 1),
+                    })
+                except Exception:
+                    continue
+            self._disks_cache = disks
+            self._disks_ts = now
 
         uptime_sec = max(0, int(time.time() - psutil.boot_time()))
         batt = None
@@ -462,8 +590,8 @@ class SystemMonitor:
             "cpuPercent": cpu_pct,
             "cpuTempC": cpu_temp_c,
             "cpuFreqGhz": round(freq.current / 1000, 2) if freq and freq.current else None,
-            "cpuCores": psutil.cpu_count(logical=False) or psutil.cpu_count(),
-            "cpuThreads": psutil.cpu_count(logical=True),
+            "cpuCores": self._cpu_cores_phys,
+            "cpuThreads": self._cpu_cores_log,
             "ramPercent": round(mem.percent, 1),
             "ramUsedGb": round(mem.used / (1024 ** 3), 2),
             "ramTotalGb": round(mem.total / (1024 ** 3), 1),
@@ -474,41 +602,52 @@ class SystemMonitor:
             "netUpMbps": max(0.0, tx_mbps),
             "diskReadMbs": max(0.0, disk_read_mbs),
             "diskWriteMbs": max(0.0, disk_write_mbs),
-            "disks": disks,
+            "disks": self._disks_cache,
             "uptimeSec": uptime_sec,
             "battery": batt,
-            "processCount": len(psutil.pids()),
+            "processCount": process_count if process_count is not None else len(psutil.pids()),
         }
 
-    def get_processes(self, limit: int = 80) -> list:
-        """Возвращает сгруппированные по приложению процессы с потреблением RAM и CPU."""
+    def get_processes(self, limit: int = 80, snapshot: list = None) -> list:
+        """Возвращает сгруппированные по приложению процессы с потреблением RAM и CPU из единого WinAPI-снимка."""
+        snap = snapshot if snapshot is not None else snapshot_all_processes()
+        now = time.monotonic()
+        dt = max(0.15, now - self._prev_proc_ts)
+        denom = dt * 1e7 * self._cpu_cores_log
+
         grouped = {}
-        cores = max(1, psutil.cpu_count(logical=True) or 1)
-        for proc in psutil.process_iter(["pid", "name", "memory_info", "cpu_percent"]):
-            try:
-                info = proc.info
-                name = info.get("name") or ""
-                if not name or name.lower() == "system idle process":
-                    continue
-                mem_info = info.get("memory_info")
-                rss_mb = (mem_info.rss / (1024 * 1024)) if mem_info else 0.0
-                cpu = (info.get("cpu_percent") or 0.0) / cores
-                low = name.lower()
-                if low not in grouped:
-                    grouped[low] = {
-                        "name": name,
-                        "displayName": name[:-4] if low.endswith(".exe") else name,
-                        "pids": [info["pid"]],
-                        "ramMb": rss_mb,
-                        "cpuPercent": cpu,
-                        "protected": low in PROTECTED_PROCESSES,
-                    }
-                else:
-                    grouped[low]["pids"].append(info["pid"])
-                    grouped[low]["ramMb"] += rss_mb
-                    grouped[low]["cpuPercent"] += cpu
-            except Exception:
+        next_cpu = {}
+        prev_cpu = self._prev_proc_cpu
+
+        for pid, name, rss, cpu_100ns in snap:
+            if not name:
                 continue
+            low = name.lower()
+            if low == "system idle process":
+                continue
+            next_cpu[pid] = cpu_100ns
+            prev = prev_cpu.get(pid)
+            cpu = 0.0
+            if prev is not None and cpu_100ns >= prev:
+                cpu = ((cpu_100ns - prev) / denom) * 100.0
+            rss_mb = rss / (1024 * 1024)
+            entry = grouped.get(low)
+            if entry is None:
+                grouped[low] = {
+                    "name": name,
+                    "displayName": name[:-4] if low.endswith(".exe") else name,
+                    "pids": [pid],
+                    "ramMb": rss_mb,
+                    "cpuPercent": cpu,
+                    "protected": low in PROTECTED_PROCESSES,
+                }
+            else:
+                entry["pids"].append(pid)
+                entry["ramMb"] += rss_mb
+                entry["cpuPercent"] += cpu
+
+        self._prev_proc_cpu = next_cpu
+        self._prev_proc_ts = now
 
         items = []
         for entry in grouped.values():

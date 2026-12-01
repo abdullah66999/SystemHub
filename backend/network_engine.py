@@ -391,8 +391,8 @@ $ipif = Get-NetIPInterface -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4
         return out
 
     @staticmethod
-    def get_network_processes(protected_names: set, limit: int = 12) -> list:
-        """Возвращает топ процессов с открытыми TCP/UDP сокетами прямо сейчас (~2 мс)."""
+    def get_network_processes(protected_names: set, limit: int = 12, pid_map: dict = None) -> list:
+        """Возвращает топ процессов с открытыми TCP/UDP сокетами (~10 мс с pid_map из общего снимка)."""
         groups = {}
         try:
             conns = psutil.net_connections(kind="inet")
@@ -412,12 +412,18 @@ $ipif = Get-NetIPInterface -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4
 
         for pid, counts in pid_counts.items():
             try:
-                p = psutil.Process(pid)
-                name = p.name()
+                if pid_map is not None:
+                    info = pid_map.get(pid)
+                    if not info:
+                        continue
+                    name, mem_mb = info
+                else:
+                    p = psutil.Process(pid)
+                    name = p.name()
+                    mem_mb = p.memory_info().rss / (1024 * 1024)
                 low = name.lower()
                 if low in protected_names or low == "system":
                     continue
-                mem_mb = p.memory_info().rss / (1024 * 1024)
             except Exception:
                 continue
 
