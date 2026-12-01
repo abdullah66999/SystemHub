@@ -85,6 +85,14 @@ export default function App() {
   const [avScanResult, setAvScanResult] = useState(null);
   const [avQuarantine, setAvQuarantine] = useState([]);
   const [avAlerts, setAvAlerts] = useState([]);
+  const [avExclusions, setAvExclusions] = useState([]);
+  const [avHistory, setAvHistory] = useState([]);
+  const [avFirewall, setAvFirewall] = useState(null);
+  const [avFirewallLoading, setAvFirewallLoading] = useState(false);
+  const [avUrlResult, setAvUrlResult] = useState(null);
+  const [avUrlLoading, setAvUrlLoading] = useState(false);
+  const [avSystemAudit, setAvSystemAudit] = useState(null);
+  const [avAuditLoading, setAvAuditLoading] = useState(false);
   const [avScanMode, setAvScanMode] = useState(null);
   const [avProgress, setAvProgress] = useState(null);
   const [avUpdatingRules, setAvUpdatingRules] = useState(false);
@@ -107,6 +115,8 @@ export default function App() {
     manualTimer05ms: false,
     wifiAntiScanOnGame: true,
     antivirusGuard: false,
+    avDownloadGuard: false,
+    avClipperGuard: false,
     customServers: [],
     geminiApiKey: '',
     geminiRelayUrl: '',
@@ -239,6 +249,9 @@ export default function App() {
         setAvProgress(null);
       }
       if (res?.action === 'av_update_rules') setAvUpdatingRules(false);
+      if (res?.action === 'av_scan_url') setAvUrlLoading(false);
+      if (res?.action === 'av_firewall_list' || res?.action === 'av_firewall_block' || res?.action === 'av_firewall_unblock') setAvFirewallLoading(false);
+      if (res?.action === 'av_system_audit' || res?.action === 'av_fix_proxy' || res?.action === 'av_clean_hosts') setAvAuditLoading(false);
       if (res?.ok === false && res?.error) showToast(res.error);
     });
     const u7 = api.onAppSettings((s) => s && setAppSettings((p) => ({ ...p, ...s })));
@@ -308,12 +321,26 @@ export default function App() {
     const u24 = api.onAvProgress?.((p) => {
       if (p?.phase) setAvProgress({ phase: p.phase, percent: p.percent ?? 0 });
     });
+    const u25 = api.onAvExclusions?.((items) => setAvExclusions(items || []));
+    const u26 = api.onAvHistory?.((items) => setAvHistory(items || []));
+    const u27 = api.onAvFirewall?.((data) => {
+      setAvFirewall(data || null);
+      setAvFirewallLoading(false);
+    });
+    const u28 = api.onAvUrlResult?.((res) => {
+      setAvUrlLoading(false);
+      if (res?.ok) setAvUrlResult(res);
+    });
+    const u29 = api.onAvSystemAudit?.((data) => {
+      setAvSystemAudit(data || null);
+      setAvAuditLoading(false);
+    });
 
     api.requestAll();
     api.requestAppSettings();
 
     return () => {
-      [u1, u1c, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u17, u18, u19, u20, u21, u22, u23, u24].forEach((fn) => fn?.());
+      [u1, u1c, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u17, u18, u19, u20, u21, u22, u23, u24, u25, u26, u27, u28, u29].forEach((fn) => fn?.());
     };
   }, [showToast]);
 
@@ -736,6 +763,14 @@ export default function App() {
               avScanResult={avScanResult}
               avQuarantine={avQuarantine}
               avAlerts={avAlerts}
+              avExclusions={avExclusions}
+              avHistory={avHistory}
+              avFirewall={avFirewall}
+              avFirewallLoading={avFirewallLoading}
+              avUrlResult={avUrlResult}
+              avUrlLoading={avUrlLoading}
+              avSystemAudit={avSystemAudit}
+              avAuditLoading={avAuditLoading}
               avAiVerdicts={avAiVerdicts}
               avAiLoadingTarget={avAiLoadingTarget}
               scanningMode={avScanMode}
@@ -777,9 +812,51 @@ export default function App() {
               onRestore={(id) => window.systemHub?.avRestore?.(id)}
               onDeleteQuarantine={(id) => window.systemHub?.avDeleteQuarantine?.(id)}
               onAskAi={(finding) => {
-                const key = finding.path || finding.name;
+                const key = finding.path || finding.url || finding.name;
                 setAvAiLoadingTarget(key);
                 window.systemHub?.avAiAnalyze?.(finding);
+              }}
+              onScanUrl={(url) => {
+                setAvUrlLoading(true);
+                window.systemHub?.avScanUrl?.(url);
+              }}
+              onRefreshFirewall={() => {
+                setAvFirewallLoading(true);
+                window.systemHub?.avFirewallList?.();
+              }}
+              onBlockFirewall={(exePath, label) => {
+                setAvFirewallLoading(true);
+                window.systemHub?.avFirewallBlock?.(exePath, label);
+              }}
+              onBlockFirewallPickExe={async () => {
+                const picked = await window.systemHub?.pickAvTarget?.('exe');
+                if (picked) {
+                  setAvFirewallLoading(true);
+                  window.systemHub?.avFirewallBlock?.(picked, '');
+                }
+              }}
+              onUnblockFirewall={(ruleName) => {
+                setAvFirewallLoading(true);
+                window.systemHub?.avFirewallUnblock?.(ruleName);
+              }}
+              onAddExclusion={(p) => window.systemHub?.avExclusionAdd?.(p)}
+              onPickExclusion={async (kind) => {
+                const picked = await window.systemHub?.pickAvTarget?.(kind);
+                if (picked) window.systemHub?.avExclusionAdd?.(picked);
+              }}
+              onRemoveExclusion={(p) => window.systemHub?.avExclusionRemove?.(p)}
+              onClearHistory={() => window.systemHub?.avHistoryClear?.()}
+              onRunSystemAudit={() => {
+                setAvAuditLoading(true);
+                window.systemHub?.avSystemAudit?.();
+              }}
+              onFixProxy={() => {
+                setAvAuditLoading(true);
+                window.systemHub?.avFixProxy?.();
+              }}
+              onCleanHosts={() => {
+                setAvAuditLoading(true);
+                window.systemHub?.avCleanHosts?.();
               }}
               onUpdateConfig={handleUpdateConfig}
               onDismissAlerts={() => setAvAlerts([])}

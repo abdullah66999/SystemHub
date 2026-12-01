@@ -84,6 +84,10 @@ let latestJunkScan = null;
 let latestDiskAnalysis = null;
 let latestAvStatus = null;
 let latestAvQuarantine = null;
+let latestAvExclusions = null;
+let latestAvHistory = null;
+let latestAvFirewall = null;
+let latestAvSystemAudit = null;
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const APP_DIR = app.isPackaged ? app.getAppPath() : ROOT_DIR;
@@ -154,6 +158,10 @@ function sendCachedSnapshot(targetWin) {
   if (latestDiskAnalysis) wc.send('daemon:disk-analysis', latestDiskAnalysis);
   if (latestAvStatus) wc.send('daemon:av-status', latestAvStatus);
   if (latestAvQuarantine) wc.send('daemon:av-quarantine', latestAvQuarantine);
+  if (latestAvExclusions) wc.send('daemon:av-exclusions', latestAvExclusions);
+  if (latestAvHistory) wc.send('daemon:av-history', latestAvHistory);
+  if (latestAvFirewall) wc.send('daemon:av-firewall', latestAvFirewall);
+  if (latestAvSystemAudit) wc.send('daemon:av-system-audit', latestAvSystemAudit);
   wc.send('app:settings', appSettings);
 }
 
@@ -288,6 +296,20 @@ function startPythonDaemon() {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-ai', msg);
         } else if (msg.type === 'av_alert') {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-alert', msg.items || []);
+        } else if (msg.type === 'av_exclusions') {
+          latestAvExclusions = msg.items || [];
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-exclusions', latestAvExclusions);
+        } else if (msg.type === 'av_history') {
+          latestAvHistory = msg.items || [];
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-history', latestAvHistory);
+        } else if (msg.type === 'av_firewall') {
+          latestAvFirewall = msg;
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-firewall', msg);
+        } else if (msg.type === 'av_url_result') {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-url-result', msg);
+        } else if (msg.type === 'av_system_audit') {
+          latestAvSystemAudit = msg;
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-system-audit', msg);
         } else if (msg.type === 'action_result') {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:action-result', msg);
         } else if (msg.type === 'toast') {
@@ -440,10 +462,19 @@ ipcMain.on('app:set-settings', (_, patch) => {
 
 ipcMain.handle('av:pick-target', async (_, kind) => {
   const properties = kind === 'folder' ? ['openDirectory'] : ['openFile'];
-  const res = await dialog.showOpenDialog(mainWindow || undefined, {
-    title: kind === 'folder' ? 'Выберите папку для проверки' : 'Выберите файл для проверки',
+  const opts = {
+    title:
+      kind === 'folder'
+        ? 'Выберите папку'
+        : kind === 'exe'
+        ? 'Выберите программу (.exe) для блокировки в фаерволе'
+        : 'Выберите файл для проверки или исключения',
     properties,
-  });
+  };
+  if (kind === 'exe') {
+    opts.filters = [{ name: 'Программы (*.exe)', extensions: ['exe'] }];
+  }
+  const res = await dialog.showOpenDialog(mainWindow || undefined, opts);
   if (res.canceled || !res.filePaths?.length) return null;
   return res.filePaths[0];
 });

@@ -34,6 +34,16 @@ import zipfile
 import psutil
 
 from sys_monitor import PROTECTED_PROCESSES
+from antivirus_tools import (
+    ClipperGuard,
+    audit_system_shield,
+    block_firewall_app,
+    clean_hosts_entries,
+    fix_system_proxy,
+    list_firewall_state,
+    scan_url as _scan_url_tool,
+    unblock_firewall_app,
+)
 
 try:
     import yara_x
@@ -174,7 +184,13 @@ rule Keylogger_Injection_Combo {
 """
 
 SCAN_EXTENSIONS = {
-    ".exe", ".dll", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".vbe", ".hta", ".scr", ".com", ".pif"
+    ".exe", ".dll", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".vbe", ".hta", ".scr", ".com", ".pif", ".lnk", ".zip"
+}
+DOWNLOAD_WATCH_EXTS = {
+    ".exe", ".dll", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".vbe", ".hta", ".scr", ".com", ".pif", ".lnk", ".zip"
+}
+ARCHIVE_INNER_EXTS = {
+    ".exe", ".dll", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".vbe", ".hta", ".scr", ".com", ".pif", ".lnk"
 }
 SCRIPT_EXTENSIONS = {".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".vbe", ".hta"}
 
@@ -296,6 +312,8 @@ class AntivirusEngine:
         self.yara_compiled_path = os.path.join(data_dir, "yara-forge-compiled.yrx")
         self.yara_meta_path = os.path.join(data_dir, "yara-forge-meta.json")
         self.custom_rules_path = os.path.join(data_dir, "yara_rules.yar")
+        self.exclusions_path = os.path.join(data_dir, "av-exclusions.json")
+        self.history_path = os.path.join(data_dir, "av-history.json")
         os.makedirs(self.quarantine_dir, exist_ok=True)
 
         self._rules = None
@@ -308,6 +326,12 @@ class AntivirusEngine:
         self._seen_pids = set()
         self._alerted_paths = set()
         self._last_guard_check = 0.0
+        self._last_dl_check = 0.0
+        self._seen_downloads = {}  # norm_path -> (mtime_ns, size)
+        self._dl_seeded = False
+        self._clipper = ClipperGuard()
+        self._exclusions = self._load_exclusions()
+        self._history = self._load_history()
         self._last_scan_report = None
 
     @staticmethod
@@ -488,8 +512,109 @@ class AntivirusEngine:
             "yaraForgeUpdated": self._yara_forge_updated,
             "pefileReady": pefile is not None,
             "quarantineCount": len(quarantine),
+            "exclusionsCount": len(self._exclusions),
+            "historyCount": len(self._history),
             "lastScan": self._last_scan_report,
         }
+
+    # --- Белый список (Исключения) и Журнал событий ---
+
+    def _load_exclusions(self) -> list:
+        if os.path.isfile(self.exclusions_path):
+            try:
+                with open(self.exclusions_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, list):
+                    return [str(x) for x in data if isinstance(x, str) and x.strip()]
+            except Exception:
+                pass
+        return []
+
+    def _save_exclusions(self):
+        try:
+            with open(self.exclusions_path, "w", encoding="utf-8") as f:
+                json.dump(self._exclusions, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def is_excluded(self, path: str) -> bool:
+        if not path or not self._exclusions:
+            return False
+        norm = os.path.normcase(os.path.abspath(path))
+        for ex in self._exclusions:
+            ex_norm = os.path.normcase(os.path.abspath(ex)).rstrip("\\/")
+            if norm == ex_norm or norm.startswith(ex_norm + os.sep):
+                return True
+        return False
+
+    def list_exclusions(self) -> list:
+        out = []
+        for p in self._exclusions:
+            out.append({
+                "path": p,
+                "name": os.path.basename(p.rstrip("\\/")) or p,
+                "isDir": os.path.isdir(p),
+                "exists": os.path.exists(p),
+            })
+        return out
+
+    def add_exclusion(self, path: str) -> dict:
+        clean = (path or "").strip().strip('"')
+        if not clean:
+            return {"ok": False, "error": "Укажите файл или папку"}
+        abs_p = os.path.abspath(clean)
+        norm = os.path.normcase(abs_p)
+        if not any(os.path.normcase(os.path.abspath(x)) == norm for x in self._exclusions):
+            self._exclusions.insert(0, abs_p)
+            self._save_exclusions()
+            self.record_event("exclusion", f"Добавлено в белый список: {os.path.basename(abs_p) or abs_p}", abs_p, "safe")
+        return {"ok": True, "items": self.list_exclusions()}
+
+    def remove_exclusion(self, path: str) -> dict:
+        norm = os.path.normcase(os.path.abspath((path or "").strip()))
+        self._exclusions = [x for x in self._exclusions if os.path.normcase(os.path.abspath(x)) != norm]
+        self._save_exclusions()
+        return {"ok": True, "items": self.list_exclusions()}
+
+    def _load_history(self) -> list:
+        if os.path.isfile(self.history_path):
+            try:
+                with open(self.history_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, list):
+                    return data[:50]
+            except Exception:
+                pass
+        return []
+
+    def _save_history(self):
+        try:
+            with open(self.history_path, "w", encoding="utf-8") as f:
+                json.dump(self._history[:50], f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def record_event(self, kind: str, title: str, detail: str = "", level: str = "info"):
+        ev = {
+            "id": uuid.uuid4().hex[:10],
+            "ts": int(time.time() * 1000),
+            "date": time.strftime("%d.%m %H:%M:%S"),
+            "kind": kind,
+            "title": title,
+            "detail": detail[:220],
+            "level": level,
+        }
+        self._history.insert(0, ev)
+        self._history = self._history[:50]
+        self._save_history()
+
+    def list_history(self) -> list:
+        return list(self._history)
+
+    def clear_history(self) -> dict:
+        self._history = []
+        self._save_history()
+        return {"ok": True, "items": []}
 
     def _batch_verify_signatures(self, paths: list) -> dict:
         """Пакетно проверяет электронные подписи (WinVerifyTrust за 2с + Get-AuthenticodeSignature только для каталожных)."""
@@ -691,10 +816,114 @@ class AntivirusEngine:
         self._static_cache[cache_key] = result
         return result
 
+    def _analyze_zip_archive(self, path: str) -> dict:
+        """Безопасная проверка содержимого .zip архива прямо в памяти (без распаковки на диск)."""
+        self._ensure_yara()
+        sha256 = _sha256_file(path)
+        size_mb = round(os.path.getsize(path) / (1024 * 1024), 2)
+        score = 0
+        reasons = []
+        yara_matches = []
+        inspected = 0
+        double_ext_rx = re.compile(r"\.(pdf|docx?|xlsx?|jpg|jpeg|png|mp4|txt|mp3)\.(exe|scr|bat|cmd|vbs|js|ps1|hta|com|pif|lnk)$", re.I)
+
+        try:
+            if os.path.getsize(path) > 60 * 1024 * 1024:
+                return {
+                    "ok": True, "name": os.path.basename(path), "path": path, "sizeMb": size_mb,
+                    "sha256": sha256, "signed": False, "signer": "", "knownClean": False, "knownMalware": False,
+                    "yaraMatches": [], "entropyMax": 0.0, "suspiciousApis": [], "scriptSnippet": "",
+                    "riskScore": 0, "level": "safe",
+                    "reasons": ["Архив крупнее 60 МБ пропущен от распаковки в ОЗУ — распакуйте в папку для проверки"],
+                }
+            with zipfile.ZipFile(path, "r") as zf:
+                infos = zf.infolist()[:120]
+                total_uncomp = 0
+                for zi in infos:
+                    if zi.is_dir():
+                        continue
+                    inner_name = os.path.basename(zi.filename)
+                    inner_low = inner_name.lower()
+                    ext = os.path.splitext(inner_low)[1]
+
+                    if double_ext_rx.search(inner_low):
+                        score += 75
+                        reasons.append(f"Двойное расширение-приманка в архиве: {inner_name}")
+
+                    if ext not in ARCHIVE_INNER_EXTS:
+                        continue
+                    if zi.flag_bits & 0x1:
+                        score += 24
+                        reasons.append(f"Запароленный архив с исполняемым файлом ({inner_name}) — классический способ обхода антивируса")
+                        continue
+                    if zi.file_size > 15 * 1024 * 1024 or (total_uncomp + zi.file_size) > 28 * 1024 * 1024:
+                        continue
+                    inspected += 1
+                    if inspected > 20:
+                        break
+                    total_uncomp += zi.file_size
+                    try:
+                        raw = zf.read(zi)
+                    except Exception:
+                        continue
+
+                    if self._rules is not None and raw:
+                        try:
+                            mres = self._rules.scan(raw)
+                            for m in mres.matching_rules[:3]:
+                                meta = dict(m.metadata)
+                                title = meta.get("title") or m.identifier
+                                sev = str(meta.get("severity") or "suspicious").lower()
+                                score += 65 if sev == "danger" else 40
+                                label = f"{inner_name}: {title}"
+                                if label not in yara_matches:
+                                    yara_matches.append(label)
+                                    reasons.append(f"YARA внутри архива ({inner_name}): {title}")
+                        except Exception:
+                            pass
+
+                    if ext in (".exe", ".dll", ".scr") and len(raw) > 2048:
+                        ent = _shannon_entropy(raw[:262144])
+                        if ent >= 7.35:
+                            score += 18
+                            reasons.append(f"Внутри архива упакованный/зашифрованный файл {inner_name} (энтропия {round(ent, 2)})")
+                    elif ext in (".bat", ".ps1", ".vbs", ".js", ".hta"):
+                        score += 16
+                        reasons.append(f"Внутри архива обнаружен исполняемый скрипт: {inner_name}")
+        except zipfile.BadZipFile:
+            reasons.append("Архив повреждён или не является стандартным ZIP")
+        except Exception as e:
+            reasons.append(f"Ошибка разбора архива: {e}")
+
+        score = min(100, score)
+        level = "danger" if score >= 65 else ("suspicious" if score >= 28 else "safe")
+        return {
+            "ok": True,
+            "name": os.path.basename(path),
+            "path": path,
+            "sizeMb": size_mb,
+            "sha256": sha256,
+            "signed": False,
+            "signer": "",
+            "knownClean": False,
+            "knownMalware": False,
+            "yaraMatches": yara_matches,
+            "entropyMax": 0.0,
+            "suspiciousApis": [],
+            "scriptSnippet": "",
+            "riskScore": score,
+            "level": level,
+            "canQuarantine": True,
+            "reasons": reasons or [f"Архив проверен в памяти (внутренних исполняемых файлов: {inspected}) — угроз не найдено"],
+        }
+
     def analyze_single_file(self, path: str, sig_info: dict = None, check_hash_db: bool = True) -> dict:
-        """Глубокий анализ одного файла: подпись, YARA-X/Forge, PE-структура, SHA-256."""
+        """Глубокий анализ одного файла или .zip архива: подпись, YARA-X/Forge, PE-структура, SHA-256."""
         if not os.path.isfile(path):
             return {"ok": False, "error": "Файл не найден"}
+
+        if path.lower().endswith(".zip"):
+            return self._analyze_zip_archive(path)
 
         if sig_info is None:
             sig_info = self._batch_verify_signatures([path]).get(path, {"signed": False, "status": "Unknown", "signer": ""})
@@ -791,13 +1020,21 @@ class AntivirusEngine:
                 progress_cb("Анализ файла (YARA + PE + подпись)…", 45)
             res = self.analyze_single_file(clean_path, check_hash_db=True)
             findings = [res] if res.get("ok") else []
+            th = sum(1 for f in findings if f["level"] == "danger")
+            su = sum(1 for f in findings if f["level"] == "suspicious")
+            self.record_event(
+                "file",
+                f"Проверка файла: {os.path.basename(clean_path)}",
+                "; ".join((res.get("reasons") or [])[:2]) if res.get("ok") else "",
+                "danger" if th else ("suspicious" if su else "safe"),
+            )
             return {
                 "ok": True,
                 "mode": "file",
                 "target": clean_path,
                 "scannedFiles": 1,
-                "threatsCount": sum(1 for f in findings if f["level"] == "danger"),
-                "suspiciousCount": sum(1 for f in findings if f["level"] == "suspicious"),
+                "threatsCount": th,
+                "suspiciousCount": su,
                 "findings": findings,
                 "durationSec": round(time.monotonic() - t0, 2),
                 "timestamp": time.strftime("%H:%M:%S"),
@@ -809,7 +1046,10 @@ class AntivirusEngine:
         for root, _, files in os.walk(clean_path):
             for fname in files:
                 if os.path.splitext(fname)[1].lower() in SCAN_EXTENSIONS:
-                    candidates.append(os.path.join(root, fname))
+                    fp_cand = os.path.join(root, fname)
+                    if self.is_excluded(fp_cand):
+                        continue
+                    candidates.append(fp_cand)
                     if len(candidates) >= 250:
                         break
             if len(candidates) >= 250:
@@ -839,13 +1079,21 @@ class AntivirusEngine:
                     findings.append(res)
 
         findings.sort(key=lambda x: x["riskScore"], reverse=True)
+        th = sum(1 for f in findings if f["level"] == "danger")
+        su = sum(1 for f in findings if f["level"] == "suspicious")
+        self.record_event(
+            "folder",
+            f"Проверка папки: {os.path.basename(clean_path.rstrip('\\\\/')) or clean_path} ({len(candidates)} файлов)",
+            f"Угроз: {th} · подозрительных: {su}",
+            "danger" if th else ("suspicious" if su else "safe"),
+        )
         return {
             "ok": True,
             "mode": "folder",
             "target": clean_path,
             "scannedFiles": len(candidates),
-            "threatsCount": sum(1 for f in findings if f["level"] == "danger"),
-            "suspiciousCount": sum(1 for f in findings if f["level"] == "suspicious"),
+            "threatsCount": th,
+            "suspiciousCount": su,
             "findings": findings[:50],
             "durationSec": round(time.monotonic() - t0, 2),
             "timestamp": time.strftime("%H:%M:%S"),
@@ -1192,6 +1440,8 @@ class AntivirusEngine:
 
         checked_paths = set()
         for fp in target_list:
+            if self.is_excluded(fp):
+                continue
             norm = os.path.normcase(fp)
             if norm in checked_paths:
                 continue
@@ -1249,6 +1499,14 @@ class AntivirusEngine:
             "timestamp": time.strftime("%H:%M:%S"),
         }
         self._last_scan_report = report
+        lvl = "danger" if report["threatsCount"] > 0 else ("suspicious" if report["suspiciousCount"] > 0 else "safe")
+        mode_lbl = "Глубокий скан" if mode == "deep" else "Быстрая проверка ПК"
+        self.record_event(
+            "scan",
+            f"{mode_lbl}: проверено {report['scannedObjects']} объектов",
+            f"Угроз: {report['threatsCount']} · подозрительных: {report['suspiciousCount']} ({report['durationSec']}с)",
+            lvl,
+        )
         return report
 
     def check_background_guard(self, enabled: bool) -> list:
@@ -1277,7 +1535,7 @@ class AntivirusEngine:
             try:
                 p = psutil.Process(pid)
                 exe = p.exe()
-                if not exe or not os.path.isfile(exe):
+                if not exe or not os.path.isfile(exe) or self.is_excluded(exe):
                     continue
                 norm = os.path.normcase(exe)
                 if norm in self._alerted_paths:
@@ -1295,9 +1553,124 @@ class AntivirusEngine:
                     res["pids"] = [pid]
                     res["canQuarantine"] = True
                     alerts.append(res)
+                    self.record_event("guard", f"Сторож процессов: {res['name']}", "; ".join(res.get("reasons", [])[:2]), res["level"])
             except Exception:
                 continue
         return alerts
+
+    def check_download_guard(self, enabled: bool) -> list:
+        """Щит Загрузок: отслеживает новые скачанные файлы в Загрузках и на Рабочем столе до их запуска (~0.3 мс)."""
+        if not enabled:
+            self._seen_downloads.clear()
+            self._dl_seeded = False
+            return []
+
+        now = time.monotonic()
+        if now - self._last_dl_check < 4.0:
+            return []
+        self._last_dl_check = now
+
+        home = os.path.expanduser("~")
+        watch_dirs = [os.path.join(home, "Downloads"), os.path.join(home, "Desktop")]
+        now_wall = time.time()
+        current_map = {}
+        new_files = []
+
+        for d in watch_dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            try:
+                with os.scandir(d) as it:
+                    for entry in it:
+                        try:
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            ext = os.path.splitext(entry.name)[1].lower()
+                            if ext not in DOWNLOAD_WATCH_EXTS:
+                                continue
+                            st = entry.stat()
+                            norm = os.path.normcase(entry.path)
+                            sig = (st.st_mtime_ns, st.st_size)
+                            current_map[norm] = sig
+                            if self._dl_seeded and self._seen_downloads.get(norm) != sig:
+                                # Ждём ~1.5с после последней записи, чтобы браузер дописал файл
+                                if st.st_size > 0 and (now_wall - st.st_mtime) >= 1.5:
+                                    new_files.append(entry.path)
+                                else:
+                                    # Оставим на следующий тик
+                                    current_map.pop(norm, None)
+                        except Exception:
+                            continue
+            except Exception:
+                continue
+
+        if not self._dl_seeded:
+            self._seen_downloads = current_map
+            self._dl_seeded = True
+            return []
+
+        self._seen_downloads = current_map
+        alerts = []
+        for fp in new_files[:4]:
+            if self.is_excluded(fp):
+                continue
+            try:
+                res = self.analyze_single_file(fp, check_hash_db=True)
+                if not res.get("ok"):
+                    continue
+                res["kind"] = "download"
+                res["canQuarantine"] = True
+                if res["level"] in ("danger", "suspicious"):
+                    alerts.append(res)
+                    self.record_event("download", f"Щит Загрузок: подозрительный файл {res['name']}", "; ".join(res.get("reasons", [])[:2]), res["level"])
+                else:
+                    self.record_event("download", f"Щит Загрузок: {res['name']} — чисто", fp, "safe")
+            except Exception:
+                continue
+        return alerts
+
+    def check_clipper_guard(self, enabled: bool) -> list:
+        """Проверяет буфер обмена на подмену криптокошельков клиппером."""
+        alerts = self._clipper.check(enabled)
+        for a in alerts:
+            self.record_event("clipper", a["name"], "; ".join(a.get("reasons", [])[:2]), "danger")
+        return alerts
+
+    def scan_url(self, raw_url: str) -> dict:
+        res = _scan_url_tool(raw_url)
+        if res.get("ok"):
+            self.record_event("url", f"Проверка ссылки: {res['host']}", "; ".join(res.get("reasons", [])[:2]), res["level"])
+        return res
+
+    def list_firewall(self) -> dict:
+        return list_firewall_state(batch_sig_fn=self._batch_verify_signatures)
+
+    def block_firewall(self, exe_path: str, label: str = "") -> dict:
+        res = block_firewall_app(exe_path, label)
+        if res.get("ok"):
+            self.record_event("firewall", f"Фаервол: заблокирован доступ {res['name']}", res["path"], "suspicious")
+        return res
+
+    def unblock_firewall(self, rule_name: str) -> dict:
+        res = unblock_firewall_app(rule_name)
+        if res.get("ok"):
+            self.record_event("firewall", f"Фаервол: разблокировано {rule_name.removeprefix('SystemHub-Block-')}", rule_name, "safe")
+        return res
+
+    def audit_system_shield(self) -> dict:
+        return audit_system_shield()
+
+    def fix_system_proxy(self) -> dict:
+        res = fix_system_proxy()
+        if res.get("ok"):
+            self.record_event("audit", "Сброшен системный прокси / PAC-скрипт Windows", "ProxyEnable=0", "safe")
+        return res
+
+    def clean_hosts_entries(self) -> dict:
+        res = clean_hosts_entries(self.data_dir)
+        if res.get("ok") and res.get("removed", 0) > 0:
+            self.record_event("audit", f"Очищен файл hosts (удалено записей: {res['removed']})", "Сохранён бэкап hosts.backup", "safe")
+        return res
 
     def _load_quarantine_index(self) -> list:
         if not os.path.isfile(self.quarantine_index):
@@ -1361,6 +1734,7 @@ class AntivirusEngine:
             "date": time.strftime("%d.%m.%Y %H:%M"),
         })
         self._save_quarantine_index(items)
+        self.record_event("quarantine", f"Изолирован в карантин: {os.path.basename(clean_path)}", clean_path, "danger")
         return {"ok": True, "id": qid, "items": items}
 
     def restore_quarantine(self, qid: str) -> dict:

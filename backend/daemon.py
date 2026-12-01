@@ -46,6 +46,8 @@ DEFAULT_CONFIG = {
     "manualTimer05ms": False,
     "wifiAntiScanOnGame": True,
     "antivirusGuard": False,
+    "avDownloadGuard": False,
+    "avClipperGuard": False,
     "customServers": [],
     "geminiApiKey": "",
     "geminiRelayUrl": "",
@@ -254,13 +256,25 @@ class SystemHubDaemon:
                         self._emit_network_snapshot()
                         self._send({"type": "av_status", **self.antivirus.get_status()})
                         self._send({"type": "av_quarantine", "items": self.antivirus.list_quarantine()})
+                        self._send({"type": "av_exclusions", "items": self.antivirus.list_exclusions()})
+                        self._send({"type": "av_history", "items": self.antivirus.list_history()})
                     threading.Thread(target=_init_lists, daemon=True).start()
 
-                av_alerts = self.antivirus.check_background_guard(bool(self.config.get("antivirusGuard")))
-                if av_alerts:
-                    self._send({"type": "av_alert", "items": av_alerts})
-                    first = av_alerts[0]
-                    self._send({"type": "toast", "body": f"Охранник: подозрительный запуск {first.get('name')}!"})
+                all_av_alerts = []
+                proc_alerts = self.antivirus.check_background_guard(bool(self.config.get("antivirusGuard")))
+                if proc_alerts:
+                    all_av_alerts.extend(proc_alerts)
+                dl_alerts = self.antivirus.check_download_guard(bool(self.config.get("avDownloadGuard")))
+                if dl_alerts:
+                    all_av_alerts.extend(dl_alerts)
+                clip_alerts = self.antivirus.check_clipper_guard(bool(self.config.get("avClipperGuard")))
+                if clip_alerts:
+                    all_av_alerts.extend(clip_alerts)
+                if all_av_alerts:
+                    self._send({"type": "av_alert", "items": all_av_alerts})
+                    self._send({"type": "av_history", "items": self.antivirus.list_history()})
+                    first = all_av_alerts[0]
+                    self._send({"type": "toast", "body": f"Защита: {first.get('name')}!"})
 
                 self._send(payload)
                 tick += 1
@@ -703,6 +717,8 @@ class SystemHubDaemon:
             def _bg():
                 self._send({"type": "av_status", **self.antivirus.get_status()})
                 self._send({"type": "av_quarantine", "items": self.antivirus.list_quarantine()})
+                self._send({"type": "av_exclusions", "items": self.antivirus.list_exclusions()})
+                self._send({"type": "av_history", "items": self.antivirus.list_history()})
             threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "av_scan_system":
@@ -714,6 +730,7 @@ class SystemHubDaemon:
                     res = self.antivirus.scan_system(mode, progress_cb=_prog)
                     self._send({"type": "av_scan_result", **res})
                     self._send({"type": "av_status", **self.antivirus.get_status()})
+                    self._send({"type": "av_history", "items": self.antivirus.list_history()})
                     self._send({"type": "action_result", "action": action, **res})
                     if res.get("threatsCount", 0) > 0:
                         self._send({"type": "toast", "body": f"Найдено угроз: {res['threatsCount']} · подозрительных: {res.get('suspiciousCount', 0)}"})
@@ -734,6 +751,7 @@ class SystemHubDaemon:
                         self._send({"type": "av_scan_progress", "phase": phase, "percent": pct})
                     res = self.antivirus.scan_target_path(target_path, progress_cb=_prog)
                     self._send({"type": "av_scan_result", **res})
+                    self._send({"type": "av_history", "items": self.antivirus.list_history()})
                     self._send({"type": "action_result", "action": action, **res})
                     if not res.get("ok"):
                         return
@@ -799,7 +817,109 @@ class SystemHubDaemon:
             def _bg():
                 res = self.ai.analyze_security_finding(self.config, finding)
                 self._send({"type": "av_ai_result", **res})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
+
+        elif action == "av_scan_url":
+            url = cmd.get("url", "")
+            def _bg():
+                res = self.antivirus.scan_url(url)
+                self._send({"type": "av_url_result", **res})
+                self._send({"type": "av_history", "items": self.antivirus.list_history()})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
+
+        elif action == "av_firewall_list":
+            def _bg():
+                res = self.antivirus.list_firewall()
+                self._send({"type": "av_firewall", **res})
+                self._send({"type": "action_result", "action": action, "ok": True})
+            self._run_bg(action, _bg)
+
+        elif action == "av_firewall_block":
+            exe_path = cmd.get("path", "")
+            label = cmd.get("label", "")
+            def _bg():
+                res = self.antivirus.block_firewall(exe_path, label)
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": f"Фаервол: доступ в сеть заблокирован ({res.get('name')})"})
+                    self._send({"type": "av_firewall", **self.antivirus.list_firewall()})
+                    self._send({"type": "av_history", "items": self.antivirus.list_history()})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
+
+        elif action == "av_firewall_unblock":
+            rule_name = cmd.get("ruleName", "")
+            def _bg():
+                res = self.antivirus.unblock_firewall(rule_name)
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": "Блокировка в фаерволе снята"})
+                    self._send({"type": "av_firewall", **self.antivirus.list_firewall()})
+                    self._send({"type": "av_history", "items": self.antivirus.list_history()})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
+
+        elif action == "av_exclusions_list":
+            self._run_bg(action, lambda: self._send({"type": "av_exclusions", "items": self.antivirus.list_exclusions()}))
+
+        elif action == "av_exclusion_add":
+            target_p = cmd.get("path", "")
+            def _bg():
+                res = self.antivirus.add_exclusion(target_p)
+                if res.get("ok"):
+                    self._send({"type": "av_exclusions", "items": res.get("items", [])})
+                    self._send({"type": "av_status", **self.antivirus.get_status()})
+                    self._send({"type": "av_history", "items": self.antivirus.list_history()})
+                    self._send({"type": "toast", "body": "Добавлено в белый список антивируса"})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
+
+        elif action == "av_exclusion_remove":
+            target_p = cmd.get("path", "")
+            def _bg():
+                res = self.antivirus.remove_exclusion(target_p)
+                if res.get("ok"):
+                    self._send({"type": "av_exclusions", "items": res.get("items", [])})
+                    self._send({"type": "av_status", **self.antivirus.get_status()})
+                    self._send({"type": "toast", "body": "Удалено из белого списка"})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
+
+        elif action == "av_history_clear":
+            def _bg():
+                res = self.antivirus.clear_history()
+                self._send({"type": "av_history", "items": []})
+                self._send({"type": "toast", "body": "Журнал безопасности очищен"})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
+
+        elif action == "av_system_audit":
+            def _bg():
+                res = self.antivirus.audit_system_shield()
+                self._send({"type": "av_system_audit", **res})
+                self._send({"type": "action_result", "action": action, "ok": True})
+            self._run_bg(action, _bg)
+
+        elif action == "av_fix_proxy":
+            def _bg():
+                res = self.antivirus.fix_system_proxy()
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": "Системный прокси и PAC-скрипт сброшены"})
+                    self._send({"type": "av_system_audit", **self.antivirus.audit_system_shield()})
+                    self._send({"type": "av_history", "items": self.antivirus.list_history()})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
+
+        elif action == "av_clean_hosts":
+            def _bg():
+                res = self.antivirus.clean_hosts_entries()
+                if res.get("ok"):
+                    rem = res.get("removed", 0)
+                    msg = f"Очищен hosts (удалено блокировок: {rem}, бэкап сохранён)" if rem > 0 else "Вредоносных блокировок в hosts не найдено"
+                    self._send({"type": "toast", "body": msg})
+                    self._send({"type": "av_system_audit", **self.antivirus.audit_system_shield()})
+                    self._send({"type": "av_history", "items": self.antivirus.list_history()})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
 
         elif action == "quit":
             self._stop_live_ping()

@@ -276,6 +276,6 @@ class AiEngine:
                 },
             )
             parsed = json.loads(resp.text)
-            return {"ok": True, "data": parsed, "target": finding.get("path") or finding.get("name")}
+            return {"ok": True, "data": parsed, "target": finding.get("path") or finding.get("url") or finding.get("name")}
         except Exception as e:
-            return {"ok": False, "error": self._friendly_error(e), "target": finding.get("path") or finding.get("name")}
+            return {"ok": False, "error": self._friendly_error(e), "target": finding.get("path") or finding.get("url") or finding.get("name")}
