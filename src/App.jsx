@@ -708,14 +708,12 @@ export default function App() {
       <AiDrawer
         open={aiOpen}
         onClose={() => setAiOpen(false)}
-        config={config}
         aiLoading={aiLoading}
         aiMessages={aiMessages}
         aiExplain={aiExplain}
         onDiagnose={handleDiagnoseAi}
         onSendChat={handleSendAiChat}
         onRunAction={handleRunAiAction}
-        onOpenSettings={() => setSettingsOpen(true)}
       />
 
       <SettingsModal
@@ -726,8 +724,6 @@ export default function App() {
         onThemeChange={handleThemeChange}
         config={config}
         appSettings={appSettings}
-        aiTesting={aiTesting}
-        aiTestResult={aiTestResult}
         onUpdateConfig={(patch) => {
           setConfig((p) => ({ ...p, ...patch }));
           window.systemHub?.setConfig(patch);
@@ -735,11 +731,6 @@ export default function App() {
         onSetAppSettings={(patch) => {
           setAppSettings((p) => ({ ...p, ...patch }));
           window.systemHub?.setAppSettings(patch);
-        }}
-        onTestAi={(params) => {
-          setAiTesting(true);
-          setAiTestResult(null);
-          window.systemHub?.aiTest?.(params);
         }}
       />
     </div>

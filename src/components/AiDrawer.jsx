@@ -1,24 +1,20 @@
 import React, { useState } from 'react';
-import { X, Sparkles, Send, Settings, CheckCircle2, AlertTriangle, Zap } from 'lucide-react';
+import { X, Sparkles, Send, CheckCircle2, AlertTriangle, Zap } from 'lucide-react';
 import { GlassTooltip } from './GlassTooltip.jsx';
 
 export function AiDrawer({
   open,
   onClose,
-  config,
   aiLoading,
   aiMessages,
   aiExplain,
   onDiagnose,
   onSendChat,
   onRunAction,
-  onOpenSettings,
 }) {
   const [input, setInput] = useState('');
 
   if (!open) return null;
-
-  const hasSetup = Boolean(config?.geminiApiKey || config?.geminiRelayUrl);
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -58,17 +54,6 @@ export function AiDrawer({
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => {
-                onClose();
-                onOpenSettings();
-              }}
-              title="Настроить API-ключ и релей"
-              className="w-8 h-8 rounded-full liquid-pill hover:bg-[var(--glass-hover)] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] ios-spring cursor-pointer"
-            >
-              <Settings className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
               onClick={onClose}
               aria-label="Закрыть ИИ-панель"
               className="w-8 h-8 rounded-full hover:bg-[var(--glass-subtle)] flex items-center justify-center text-[var(--text-secondary)] ios-spring cursor-pointer"
@@ -77,27 +62,6 @@ export function AiDrawer({
             </button>
           </div>
         </div>
-
-        {!hasSetup && (
-          <div className="rounded-2xl bg-[#FF9500]/12 px-4 py-3 text-[12.5px] flex flex-col gap-2">
-            <div className="font-semibold text-[#c76a00] dark:text-[#fbbf24]">
-              Нужно подключить ИИ-помощника
-            </div>
-            <div className="text-[var(--text-secondary)] leading-relaxed">
-              Вставьте API-ключ в настройках (и при необходимости адрес вашего релея для работы без VPN).
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                onOpenSettings();
-              }}
-              className="self-start px-3.5 py-1.5 rounded-full bg-[var(--text-primary)] text-[var(--bg-base)] text-[12px] font-semibold ios-spring cursor-pointer"
-            >
-              Настроить сейчас
-            </button>
-          </div>
-        )}
 
         {/* Быстрые кнопки 1-кликовой диагностики */}
         <div className="flex flex-wrap gap-1.5">
