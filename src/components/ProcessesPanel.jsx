@@ -76,20 +76,20 @@ export function ProcessesPanel({ processes, onKillProcess, onAskAi }) {
                     key={c.key}
                     scope="col"
                     aria-sort={active ? sortDir : undefined}
-                    className={`${c.align} text-[12px] font-semibold text-[var(--text-secondary)] border-b border-[var(--glass-border-outer)]`}
+                    className={`${c.align} text-[12px] font-semibold text-[var(--text-secondary)] border-b border-[var(--glass-border-outer)] px-3 py-2.5`}
                   >
-                    <button
-                      type="button"
-                      aria-description="Sortable"
-                      onClick={() => toggleSort(c.key)}
-                      className={`w-full px-4 py-3 inline-flex items-center gap-1.5 hover:bg-[var(--glass-subtle)] transition-colors cursor-pointer ${
-                        c.align === 'text-right' ? 'justify-end' : 'justify-start'
-                      }`}
-                    >
-                      <span>{c.label}</span>
+                    <div className={`inline-flex items-center gap-1 ${c.align === 'text-right' ? 'justify-end' : 'justify-start'}`}>
+                      <button
+                        type="button"
+                        aria-description="Sortable"
+                        onClick={() => toggleSort(c.key)}
+                        className="px-1 py-0.5 rounded-lg inline-flex items-center gap-1 hover:bg-[var(--glass-subtle)] transition-colors cursor-pointer"
+                      >
+                        <span>{c.label}</span>
+                        <ArrowUpDown className="w-3.5 h-3.5 sort-icon" aria-hidden="true" />
+                      </button>
                       <GlassTooltip title={c.label} text={c.tip} compact />
-                      <ArrowUpDown className="w-3.5 h-3.5 sort-icon" aria-hidden="true" />
-                    </button>
+                    </div>
                   </th>
                 );
               })}

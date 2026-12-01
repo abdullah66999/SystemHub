@@ -20,6 +20,7 @@ import {
   Plus,
   Gauge,
   Lock,
+  Loader2,
 } from 'lucide-react';
 import { AppleSwitch } from './AppleSwitch.jsx';
 import { GlassTooltip } from './GlassTooltip.jsx';
@@ -290,27 +291,35 @@ export function NetworkPanel({
             Обновить
           </button>
 
-          <button
-            type="button"
-            disabled={busyAction === 'flush_network'}
-            onClick={onFlushNetwork}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[12px] font-medium ios-spring cursor-pointer disabled:opacity-60"
-          >
-            <Sparkles className={`w-3.5 h-3.5 text-[#AF52DE] ${busyAction === 'flush_network' ? 'animate-spin' : ''}`} />
-            <span>Сброс кэша</span>
+          <div className="inline-flex items-center gap-1">
+            <button
+              type="button"
+              disabled={busyAction === 'flush_network'}
+              onClick={onFlushNetwork}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[12px] font-medium ios-spring cursor-pointer disabled:opacity-60"
+            >
+              {busyAction === 'flush_network' ? (
+                <Loader2 className="w-3.5 h-3.5 text-[#AF52DE] animate-spin" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5 text-[#AF52DE]" />
+              )}
+              <span>Сброс кэша</span>
+            </button>
             <GlassTooltip title="Очистка сетевого стека" text="Сбрасывает старые таблицы DNS, ARP и кэш маршрутов Windows (ipconfig /flushdns + netsh destinationcache) без разрыва соединения." compact />
-          </button>
+          </div>
 
-          <button
-            type="button"
-            disabled={busyAction === 'turbo_network'}
-            onClick={onTurboBoost}
-            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-[#007AFF] text-white text-[12.5px] font-semibold shadow-sm ios-spring cursor-pointer disabled:opacity-60"
-          >
-            <Zap className={`w-3.5 h-3.5 ${busyAction === 'turbo_network' ? 'animate-pulse' : ''}`} />
-            <span>{busyAction === 'turbo_network' ? 'Применение…' : 'Турбо-сеть для игр'}</span>
+          <div className="inline-flex items-center gap-1">
+            <button
+              type="button"
+              disabled={busyAction === 'turbo_network'}
+              onClick={onTurboBoost}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-[#007AFF] text-white text-[12.5px] font-semibold shadow-sm ios-spring cursor-pointer disabled:opacity-60"
+            >
+              {busyAction === 'turbo_network' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+              <span>{busyAction === 'turbo_network' ? 'Применение…' : 'Турбо-сеть для игр'}</span>
+            </button>
             <GlassTooltip title="Комплексный сетевой буст" text="Одним нажатием включает QoS DSCP 46 для UDP игр, отключает Nagle, сон сетевой карты, троттлинг Windows и обновляет кэш маршрутов." compact />
-          </button>
+          </div>
         </div>
       </div>
 

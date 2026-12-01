@@ -16,6 +16,7 @@ import {
   Thermometer,
   Flame,
   Check,
+  Loader2,
 } from 'lucide-react';
 import { MetricRing } from './MetricRing.jsx';
 import { AppleSwitch } from './AppleSwitch.jsx';
@@ -235,7 +236,11 @@ export function OverviewPanel({
                 className="inline-flex items-center gap-1 px-3 py-2 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[12px] font-semibold ios-spring cursor-pointer disabled:opacity-60"
                 title="Сбросить только кэш Standby (как в ISLC)"
               >
-                <Layers className={`w-3.5 h-3.5 text-[#AF52DE] ${busyAction === 'purge_standby' ? 'animate-spin' : ''}`} />
+                {busyAction === 'purge_standby' ? (
+                  <Loader2 className="w-3.5 h-3.5 text-[#AF52DE] animate-spin" />
+                ) : (
+                  <Layers className="w-3.5 h-3.5 text-[#AF52DE]" />
+                )}
                 {busyAction === 'purge_standby' ? 'Сброс…' : 'Standby'}
               </button>
 
@@ -245,7 +250,11 @@ export function OverviewPanel({
                 onClick={onCleanRam}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[var(--text-primary)] text-[var(--bg-base)] text-[12.5px] font-semibold ios-spring cursor-pointer disabled:opacity-60"
               >
-                <Sparkles className={`w-3.5 h-3.5 ${busyAction === 'clean_ram' ? 'animate-spin' : ''}`} />
+                {busyAction === 'clean_ram' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
                 {busyAction === 'clean_ram' ? 'Очистка…' : 'Очистить ОЗУ'}
               </button>
             </div>
@@ -311,61 +320,67 @@ export function OverviewPanel({
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            <button
-              type="button"
-              disabled={busyAction === 'game_boost'}
-              onClick={onGameBoost}
-              className="rounded-2xl bg-[#34C759]/15 hover:bg-[#34C759]/24 text-[#1e9e42] dark:text-[#4ade80] px-3.5 py-3 flex flex-col items-start gap-1 ios-spring cursor-pointer text-left disabled:opacity-60"
-            >
-              <div className="flex items-center justify-between w-full">
-                <Zap className={`w-4 h-4 ${busyAction === 'game_boost' ? 'animate-pulse' : ''}`} />
+            <div className="relative">
+              <button
+                type="button"
+                disabled={busyAction === 'game_boost'}
+                onClick={onGameBoost}
+                className="w-full h-full rounded-2xl bg-[#34C759]/15 hover:bg-[#34C759]/24 text-[#1e9e42] dark:text-[#4ade80] px-3.5 py-3 flex flex-col items-start gap-1 ios-spring cursor-pointer text-left disabled:opacity-60"
+              >
+                {busyAction === 'game_boost' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Zap className="w-4 h-4" />}
+                <span className="text-[13px] font-semibold">{busyAction === 'game_boost' ? 'Ускорение…' : 'Игровой буст'}</span>
+                <span className="text-[11px] opacity-80">ОЗУ + питание + USB</span>
+              </button>
+              <div className="absolute top-2.5 right-2.5 z-10">
                 <GlassTooltip
                   title="Игровой буст в 1 клик"
                   text="Чистит ОЗУ + Temp, включает Игровой режим, отключает Game DVR, FSE, акселерацию мыши, усыпление USB и ставит максимальную производительность питания."
                   compact
                 />
               </div>
-              <span className="text-[13px] font-semibold">{busyAction === 'game_boost' ? 'Ускорение…' : 'Игровой буст'}</span>
-              <span className="text-[11px] opacity-80">ОЗУ + питание + USB</span>
-            </button>
+            </div>
 
-            <button
-              type="button"
-              disabled={busyAction === 'clean_temp'}
-              onClick={onCleanTemp}
-              className="rounded-2xl liquid-pill hover:bg-[var(--glass-hover)] px-3.5 py-3 flex flex-col items-start gap-1 ios-spring cursor-pointer text-left disabled:opacity-60"
-            >
-              <div className="flex items-center justify-between w-full">
-                <Trash2 className={`w-4 h-4 text-[#007AFF] ${busyAction === 'clean_temp' ? 'animate-spin' : ''}`} />
+            <div className="relative">
+              <button
+                type="button"
+                disabled={busyAction === 'clean_temp'}
+                onClick={onCleanTemp}
+                className="w-full h-full rounded-2xl liquid-pill hover:bg-[var(--glass-hover)] px-3.5 py-3 flex flex-col items-start gap-1 ios-spring cursor-pointer text-left disabled:opacity-60"
+              >
+                {busyAction === 'clean_temp' ? <Loader2 className="w-4 h-4 text-[#007AFF] animate-spin" /> : <Trash2 className="w-4 h-4 text-[#007AFF]" />}
+                <span className="text-[13px] font-semibold">{busyAction === 'clean_temp' ? 'Чистка…' : 'Очистить Temp'}</span>
+                <span className="text-[11px] text-[var(--text-secondary)]">Мусор и кэш</span>
+              </button>
+              <div className="absolute top-2.5 right-2.5 z-10">
                 <GlassTooltip
                   title="Быстрая чистка Temp"
                   text="Удаляет временные файлы из %TEMP% и Windows\\Temp. Подробный чистильщик Steam/Discord/GPU кэшей есть во вкладке «Диск и чистка»."
                   compact
                 />
               </div>
-              <span className="text-[13px] font-semibold">{busyAction === 'clean_temp' ? 'Чистка…' : 'Очистить Temp'}</span>
-              <span className="text-[11px] text-[var(--text-secondary)]">Мусор и кэш</span>
-            </button>
+            </div>
 
-            <button
-              type="button"
-              onClick={onRestorePoint}
-              disabled={busyAction === 'restore_point'}
-              className="rounded-2xl liquid-pill hover:bg-[var(--glass-hover)] px-3.5 py-3 flex flex-col items-start gap-1 ios-spring cursor-pointer text-left disabled:opacity-60"
-            >
-              <div className="flex items-center justify-between w-full">
-                <ShieldCheck className={`w-4 h-4 text-[#AF52DE] ${busyAction === 'restore_point' ? 'animate-pulse' : ''}`} />
+            <div className="relative">
+              <button
+                type="button"
+                onClick={onRestorePoint}
+                disabled={busyAction === 'restore_point'}
+                className="w-full h-full rounded-2xl liquid-pill hover:bg-[var(--glass-hover)] px-3.5 py-3 flex flex-col items-start gap-1 ios-spring cursor-pointer text-left disabled:opacity-60"
+              >
+                {busyAction === 'restore_point' ? <Loader2 className="w-4 h-4 text-[#AF52DE] animate-spin" /> : <ShieldCheck className="w-4 h-4 text-[#AF52DE]" />}
+                <span className="text-[13px] font-semibold">Точка отката</span>
+                <span className="text-[11px] text-[var(--text-secondary)]">
+                  {busyAction === 'restore_point' ? 'Создание…' : isAdmin ? 'Бэкап системы' : 'Нужен Админ'}
+                </span>
+              </button>
+              <div className="absolute top-2.5 right-2.5 z-10">
                 <GlassTooltip
                   title="Точка восстановления Windows"
                   text="Создаёт системный снимок (Checkpoint-Computer) перед настройкой Windows. Требует прав администратора; Windows разрешает не чаще 1 раза в сутки."
                   compact
                 />
               </div>
-              <span className="text-[13px] font-semibold">Точка отката</span>
-              <span className="text-[11px] text-[var(--text-secondary)]">
-                {busyAction === 'restore_point' ? 'Создание…' : isAdmin ? 'Бэкап системы' : 'Нужен Админ'}
-              </span>
-            </button>
+            </div>
           </div>
         </div>
       </div>

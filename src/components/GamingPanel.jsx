@@ -1,5 +1,5 @@
 import React from 'react';
-import { Gamepad2, Zap, Wifi, RefreshCw, Sparkles, Timer, ShieldAlert, Eye, X, Lock } from 'lucide-react';
+import { Gamepad2, Zap, Wifi, RefreshCw, Sparkles, Timer, ShieldAlert, Eye, X, Lock, Loader2 } from 'lucide-react';
 import { AppleSwitch } from './AppleSwitch.jsx';
 import { GlassTooltip } from './GlassTooltip.jsx';
 
@@ -161,7 +161,11 @@ export function GamingPanel({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[12px] font-medium ios-spring cursor-pointer disabled:opacity-60"
                 title="Сбросить кэш DNS и DirectX шейдеров"
               >
-                <Sparkles className={`w-3.5 h-3.5 text-[#AF52DE] ${cleaningCache ? 'animate-spin' : ''}`} />
+                {cleaningCache ? (
+                  <Loader2 className="w-3.5 h-3.5 text-[#AF52DE] animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5 text-[#AF52DE]" />
+                )}
                 {cleaningCache ? 'Очистка…' : 'DNS и шейдеры'}
               </button>
               <button

@@ -287,6 +287,11 @@ function startPythonDaemon() {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:action-result', msg);
         } else if (msg.type === 'toast') {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:toast', msg);
+        } else if (msg.type === 'error') {
+          console.error('[SystemHub daemon error]', msg.message);
+          if (mainWindow && !mainWindow.isDestroyed() && msg.message) {
+            mainWindow.webContents.send('daemon:toast', { body: `Ошибка: ${msg.message}` });
+          }
         }
       } catch {}
     }

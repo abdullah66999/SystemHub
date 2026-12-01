@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { HardDrive, Trash2, RefreshCw, FolderOpen, Gamepad2, CheckSquare, Square, ShieldAlert } from 'lucide-react';
 import { GlassTooltip } from './GlassTooltip.jsx';
 import { ConfirmDialog } from './ConfirmDialog.jsx';
@@ -26,12 +26,15 @@ export function DiskPanel({
   const [drive, setDrive] = useState('C:');
   const [selected, setSelected] = useState(['gpu_shaders', 'steam_cache', 'win_temp']);
   const [confirmClean, setConfirmClean] = useState(false);
+  const didInitScan = useRef(false);
 
   useEffect(() => {
-    if ((!junkItems || junkItems.length === 0) && !scanningJunk) {
+    if (didInitScan.current) return;
+    if (!junkItems || junkItems.length === 0) {
+      didInitScan.current = true;
       onScanJunk();
     }
-  }, [junkItems, scanningJunk, onScanJunk]);
+  }, [junkItems, onScanJunk]);
 
   const toggleCat = (id) => {
     setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -106,15 +109,16 @@ export function DiskPanel({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-          {(junkItems || []).map((cat) => {
+          {(junkItems || []).map((cat, idx, arr) => {
             const isSel = selected.includes(cat.id);
+            const spanFull = arr.length % 2 === 1 && idx === arr.length - 1;
             return (
               <div
                 key={cat.id}
                 onClick={() => toggleCat(cat.id)}
                 className={`rounded-2xl bg-[var(--glass-subtle)] hover:bg-[var(--glass-hover)] px-4 py-3 flex items-center justify-between gap-3 cursor-pointer transition-all ${
                   isSel ? 'ring-1 ring-[#007AFF]' : ''
-                }`}
+                } ${spanFull ? 'md:col-span-2' : ''}`}
               >
                 <div className="min-w-0 flex flex-col gap-0.5">
                   <div className="flex items-center gap-1.5">

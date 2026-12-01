@@ -29,7 +29,7 @@ export function AiDrawer({
       <aside
         className="w-full max-w-md h-full liquid-glass-strong p-5 flex flex-col gap-4 shadow-2xl stagger-reveal"
         onClick={(e) => e.stopPropagation()}
-        aria-label="ИИ-помощник Google Gemini"
+        aria-label="ИИ-помощник SystemHub"
       >
         <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--glass-border-outer)]">
           <div className="flex items-center gap-2">

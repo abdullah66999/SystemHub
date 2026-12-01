@@ -233,12 +233,29 @@ class SystemHubDaemon:
             self._poll_trigger.wait(timeout=interval)
             self._poll_trigger.clear()
 
+    def _run_bg(self, action: str, fn):
+        """Запускает фоновую задачу с гарантированным перехватом исключений, чтобы кнопки UI не зависали."""
+        def _wrapped():
+            try:
+                fn()
+            except Exception as e:
+                self._send({"type": "action_result", "action": action, "ok": False, "error": str(e)})
+        threading.Thread(target=_wrapped, daemon=True).start()
+
     def _build_ai_snapshot(self) -> dict:
-        """Формирует обезличенный снимок состояния ПК для Gemini без секретов и личных файлов."""
+        """Формирует обезличенный снимок состояния ПК для ИИ без секретов и личных файлов."""
         tweak_summary = [
             {"id": t["id"], "cat": t["category"], "title": t["title"], "enabled": t["enabled"]}
             for t in self.tweaks.list_tweaks()
         ]
+        av_last = self.antivirus._last_scan_report
+        av_summary = None
+        if isinstance(av_last, dict):
+            av_summary = {
+                "threatsCount": av_last.get("threatsCount", 0),
+                "suspiciousCount": av_last.get("suspiciousCount", 0),
+                "timestamp": av_last.get("timestamp"),
+            }
         return {
             "metrics": self._last_metrics or {},
             "gaming": self._last_gaming or {},
@@ -246,6 +263,7 @@ class SystemHubDaemon:
             "lastPingServers": self._last_ping,
             "lastTraceroute": self._last_traceroute,
             "lastBufferbloat": self._last_bufferbloat,
+            "lastSecurityScan": av_summary,
             "topProcesses": [
                 {"name": p["name"], "ramMb": p["ramMb"], "cpuPct": p["cpuPercent"], "protected": p["protected"]}
                 for p in (self._last_procs or [])[:16]
@@ -264,21 +282,21 @@ class SystemHubDaemon:
             def _bg():
                 self._send({"type": "startup_list", "items": list_startup_items()})
                 self._send({"type": "action_result", "action": action, "ok": True})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "toggle_startup":
             def _bg():
                 res = toggle_startup_item(cmd.get("id"), bool(cmd.get("enabled")))
                 self._send({"type": "action_result", "action": action, **res})
                 self._send({"type": "startup_list", "items": list_startup_items()})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "delete_startup":
             def _bg():
                 res = delete_startup_item(cmd.get("id"))
                 self._send({"type": "action_result", "action": action, **res})
                 self._send({"type": "startup_list", "items": list_startup_items()})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "kill_process":
             res = self.monitor.kill_process_group(cmd.get("name"))
@@ -300,7 +318,7 @@ class SystemHubDaemon:
                 self._send({"type": "toast", "body": msg})
                 self._send({"type": "action_result", "action": action, **res})
                 self._poll_trigger.set()
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "clean_ram_heavy":
             kill_names = cmd.get("killNames") or []
@@ -318,7 +336,7 @@ class SystemHubDaemon:
                 self._send({"type": "toast", "body": " · ".join(parts)})
                 self._send({"type": "action_result", "action": action, **res})
                 self._poll_trigger.set()
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "purge_standby":
             def _bg():
@@ -329,7 +347,7 @@ class SystemHubDaemon:
                     res.setdefault("error", "Для сброса Standby-кэша (ISLC) нужны права администратора")
                 self._send({"type": "action_result", "action": action, **res})
                 self._poll_trigger.set()
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "clean_temp":
             def _bg():
@@ -337,22 +355,29 @@ class SystemHubDaemon:
                 self._send({"type": "toast", "body": f"Временные файлы очищены: {res.get('freedMb', 0)} МБ"})
                 self._send({"type": "action_result", "action": action, **res})
                 self._poll_trigger.set()
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "game_boost":
             def _bg():
                 ram_res = self.monitor.clean_ram()
                 temp_res = self.monitor.clean_temp_files()
+                applied = 0
+                skipped_admin = 0
                 for tid in ("game_mode", "disable_game_dvr", "disable_fse", "raw_mouse", "ultimate_power", "disable_usb_suspend"):
-                    self.tweaks.apply_tweak(tid, True)
+                    r = self.tweaks.apply_tweak(tid, True)
+                    if r.get("ok"):
+                        applied += 1
+                    elif r.get("needsAdmin"):
+                        skipped_admin += 1
+                suffix = f", твиков: {applied}" + (" (для питания/USB включите Админа)" if skipped_admin else "")
                 self._send({
                     "type": "toast",
-                    "body": f"Игровой буст: ОЗУ +{ram_res.get('freedMb', 0)} МБ, Temp +{temp_res.get('freedMb', 0)} МБ, питание и USB ускорены",
+                    "body": f"Игровой буст: ОЗУ −{ram_res.get('freedMb', 0)} МБ, Temp −{temp_res.get('freedMb', 0)} МБ{suffix}",
                 })
-                self._send({"type": "action_result", "action": action, "ok": True})
+                self._send({"type": "action_result", "action": action, "ok": True, "applied": applied})
                 self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
                 self._poll_trigger.set()
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "save_baseline":
             m = self._last_metrics or self.monitor.get_metrics()
@@ -363,7 +388,7 @@ class SystemHubDaemon:
             self._poll_trigger.set()
 
         elif action == "refresh_tweaks":
-            threading.Thread(target=lambda: self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()}), daemon=True).start()
+            self._run_bg(action, lambda: self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()}))
 
         elif action == "apply_tweak":
             tid = cmd.get("id")
@@ -374,7 +399,7 @@ class SystemHubDaemon:
                     self._send({"type": "toast", "body": "Параметр применён" if en else "Параметр отключён / откачен"})
                 self._send({"type": "action_result", "action": action, **res})
                 self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "revert_all_tweaks":
             def _bg():
@@ -385,7 +410,7 @@ class SystemHubDaemon:
                     res.setdefault("error", "Для отката части системных твиков нужны права администратора")
                 self._send({"type": "action_result", "action": action, **res})
                 self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "create_restore_point":
             def _bg():
@@ -393,14 +418,14 @@ class SystemHubDaemon:
                 if res.get("ok"):
                     self._send({"type": "toast", "body": "Точка восстановления Windows создана"})
                 self._send({"type": "action_result", "action": action, **res})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "refresh_apps":
             def _bg():
                 items = list_bloat_apps()
                 self._send({"type": "apps_list", "items": items})
                 self._send({"type": "action_result", "action": action, "ok": True})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "remove_apps":
             pkg_ids = cmd.get("packageIds") or []
@@ -410,7 +435,7 @@ class SystemHubDaemon:
                     self._send({"type": "toast", "body": f"Удалено приложений: {res.get('removed', 0)}"})
                 self._send({"type": "action_result", "action": action, **res})
                 self._send({"type": "apps_list", "items": list_bloat_apps()})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "set_config":
             patch = cmd.get("config", {})
@@ -452,7 +477,7 @@ class SystemHubDaemon:
                 res = self.gaming.ping_servers(self.config.get("customServers", []))
                 self._last_ping = res
                 self._send({"type": "ping_result", "items": res})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "clean_game_caches":
             def _bg():
@@ -460,19 +485,19 @@ class SystemHubDaemon:
                 dns_txt = "DNS сброшен" if res.get("dnsFlushed") else "Кэш"
                 self._send({"type": "toast", "body": f"{dns_txt}, кэш шейдеров очищен: {res.get('freedMb', 0)} МБ"})
                 self._send({"type": "action_result", "action": action, **res})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "refresh_network":
             def _bg():
                 self._emit_network_snapshot()
                 self._send({"type": "action_result", "action": action, "ok": True})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "benchmark_dns":
             def _bg():
                 res = self.network.benchmark_dns()
                 self._send({"type": "dns_benchmark", "items": res})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "set_dns_preset":
             preset_id = cmd.get("presetId")
@@ -482,7 +507,7 @@ class SystemHubDaemon:
                     self._send({"type": "toast", "body": f"DNS обновлён: {res['preset']['name']}"})
                 self._send({"type": "action_result", "action": action, **res})
                 self._emit_network_snapshot()
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "set_wifi_autoconfig":
             enabled = bool(cmd.get("enabled", True))
@@ -493,14 +518,14 @@ class SystemHubDaemon:
                     self._send({"type": "toast", "body": msg})
                 self._send({"type": "action_result", "action": action, **res})
                 self._emit_network_snapshot()
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "flush_network":
             def _bg():
                 res = self.network.flush_network_stack()
                 self._send({"type": "toast", "body": "Кэш DNS, ARP и маршрутов очищен"})
                 self._send({"type": "action_result", "action": action, **res})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "run_traceroute":
             host = cmd.get("host", "162.254.198.1")
@@ -508,7 +533,7 @@ class SystemHubDaemon:
                 res = self.network.run_traceroute(host)
                 self._last_traceroute = res
                 self._send({"type": "traceroute_result", **res})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "run_bufferbloat":
             host = cmd.get("host", "1.1.1.1")
@@ -516,7 +541,7 @@ class SystemHubDaemon:
                 res = self.network.run_bufferbloat_test(host)
                 self._last_bufferbloat = res
                 self._send({"type": "bufferbloat_result", **res})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "turbo_network_boost":
             def _bg():
@@ -551,7 +576,7 @@ class SystemHubDaemon:
                     self._send({"type": "action_result", "action": action, "ok": True, "applied": applied})
                     self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
                     self._emit_network_snapshot()
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "start_live_ping":
             self._start_live_ping(cmd.get("host"))
@@ -564,7 +589,7 @@ class SystemHubDaemon:
                 items = scan_junk_categories()
                 self._send({"type": "junk_scan", "items": items})
                 self._send({"type": "action_result", "action": action, "ok": True})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "clean_junk":
             cat_ids = cmd.get("catIds") or []
@@ -573,7 +598,7 @@ class SystemHubDaemon:
                 self._send({"type": "toast", "body": f"Очищено игрового/системного кэша: {res.get('freedMb', 0)} МБ"})
                 self._send({"type": "action_result", "action": action, **res})
                 self._send({"type": "junk_scan", "items": scan_junk_categories()})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "analyze_disk":
             drive = cmd.get("drive", "C:")
@@ -581,7 +606,7 @@ class SystemHubDaemon:
                 res = analyze_disk_space(drive)
                 self._send({"type": "disk_analysis", **res})
                 self._send({"type": "action_result", "action": action, "ok": bool(res.get("ok"))})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "ai_test":
             def _bg():
@@ -592,9 +617,9 @@ class SystemHubDaemon:
                     cmd.get("model", self.config.get("geminiModel", "")),
                 )
                 if res.get("ok"):
-                    self._send({"type": "toast", "body": f"Gemini подключён ({res.get('model')})"})
+                    self._send({"type": "toast", "body": f"ИИ подключён ({res.get('model')})"})
                 self._send({"type": "ai_test_result", **res})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "ai_diagnose":
             focus = cmd.get("focus", "general")
@@ -602,7 +627,7 @@ class SystemHubDaemon:
                 snap = self._build_ai_snapshot()
                 res = self.ai.diagnose_system(self.config, snap, focus)
                 self._send({"type": "ai_response", **res})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "ai_chat":
             msg_text = cmd.get("message", "")
@@ -611,7 +636,7 @@ class SystemHubDaemon:
                 snap = self._build_ai_snapshot()
                 res = self.ai.chat_with_context(self.config, msg_text, snap, history)
                 self._send({"type": "ai_response", **res})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "ai_explain":
             kind = cmd.get("kind", "process")
@@ -620,7 +645,7 @@ class SystemHubDaemon:
             def _bg():
                 res = self.ai.explain_item(self.config, kind, name, detail)
                 self._send({"type": "ai_explain_result", **res})
-            threading.Thread(target=_bg, daemon=True).start()
+            self._run_bg(action, _bg)
 
         elif action == "av_status":
             def _bg():

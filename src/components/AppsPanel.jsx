@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Search, RefreshCw, Trash2, CheckSquare, Square, ShieldAlert } from 'lucide-react';
 import { ConfirmDialog } from './ConfirmDialog.jsx';
 import { GlassTooltip } from './GlassTooltip.jsx';
@@ -15,9 +15,14 @@ export function AppsPanel({ apps, loaded, refreshing, removing, isAdmin, onRefre
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState([]);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const didAutoLoad = useRef(false);
 
   useEffect(() => {
-    if (!loaded && !refreshing) onRefresh();
+    if (didAutoLoad.current) return;
+    if (!loaded && !refreshing) {
+      didAutoLoad.current = true;
+      onRefresh();
+    }
   }, [loaded, refreshing, onRefresh]);
 
   const installedList = useMemo(() => apps.filter((a) => a.installed), [apps]);
@@ -85,14 +90,16 @@ export function AppsPanel({ apps, loaded, refreshing, removing, isAdmin, onRefre
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={selectSafeBloat}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[12.5px] font-medium ios-spring cursor-pointer"
-          >
-            <span>Выбрать рекламу и ИИ</span>
-            <GlassTooltip title="Быстрый выбор нейрослопа и рекламы" text="Автоматически выделяет все установленные ИИ-компоненты Copilot/Bing/рекламные плитки без затрагивания нужных программ." compact />
-          </button>
+          <div className="inline-flex items-center gap-1">
+            <button
+              type="button"
+              onClick={selectSafeBloat}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[12.5px] font-medium ios-spring cursor-pointer"
+            >
+              <span>Выбрать рекламу и ИИ</span>
+            </button>
+            <GlassTooltip title="Быстрый выбор рекламы и ИИ-мусора" text="Автоматически выделяет все установленные ИИ-компоненты Copilot/Bing/рекламные плитки без затрагивания нужных программ." compact />
+          </div>
           <button
             type="button"
             disabled={refreshing}

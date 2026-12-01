@@ -191,6 +191,11 @@ export default function App() {
       if (res?.action === 'scan_junk') setScanningJunk(false);
       if (res?.action === 'clean_junk') setCleaningJunk(false);
       if (res?.action === 'analyze_disk') setAnalyzingDisk(false);
+      if (res?.action === 'ping_servers') setPinging(false);
+      if (res?.action === 'benchmark_dns') setBenchmarkingDns(false);
+      if (res?.action === 'run_traceroute') setTracerouting(false);
+      if (res?.action === 'run_bufferbloat') setBufferbloating(false);
+      if (res?.action === 'ai_diagnose' || res?.action === 'ai_chat' || res?.action === 'ai_explain') setAiLoading(false);
       if (res?.action === 'av_scan_system' || res?.action === 'av_scan_path') {
         setAvScanMode(null);
         setAvProgress(null);
@@ -239,7 +244,7 @@ export default function App() {
       if (res?.ok && res?.data) {
         setAiExplain({ name: res.name, ...res.data });
       } else {
-        setAiMessages((prev) => [...prev, { role: 'ai', error: res?.error || 'Не удалось получить ответ от Gemini' }]);
+        setAiMessages((prev) => [...prev, { role: 'ai', error: res?.error || 'Не удалось получить ответ от ИИ' }]);
       }
     });
     const u19 = api.onAvStatus?.((st) => setAvStatus(st || null));

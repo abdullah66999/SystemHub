@@ -47,15 +47,17 @@ export function TweaksPanel({ tweaks, isAdmin, pendingTweakId, onApplyTweak, onR
         </div>
 
         {backupCount > 0 && (
-          <button
-            type="button"
-            onClick={() => setConfirmRevert(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[12.5px] font-semibold ios-spring cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5 text-[#007AFF]" />
-            <span>Откатить изменения ({backupCount})</span>
+          <div className="inline-flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setConfirmRevert(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[12.5px] font-semibold ios-spring cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5 text-[#007AFF]" />
+              <span>Откатить изменения ({backupCount})</span>
+            </button>
             <GlassTooltip title="Откат всех твиков" text="Возвращает все изменённые настройки реестра, служб и питания к значениям, которые были до применения в SystemHub." compact />
-          </button>
+          </div>
         )}
       </div>
 
