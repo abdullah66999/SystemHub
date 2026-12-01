@@ -631,32 +631,54 @@ class SystemHubDaemon:
         elif action == "av_scan_system":
             mode = cmd.get("mode", "quick")
             def _bg():
-                res = self.antivirus.scan_system(mode)
-                self._send({"type": "av_scan_result", **res})
-                self._send({"type": "av_status", **self.antivirus.get_status()})
-                self._send({"type": "action_result", "action": action, **res})
-                if res.get("threatsCount", 0) > 0:
-                    self._send({"type": "toast", "body": f"Найдено угроз: {res['threatsCount']} · подозрительных: {res.get('suspiciousCount', 0)}"})
-                elif res.get("suspiciousCount", 0) > 0:
-                    self._send({"type": "toast", "body": f"Угроз не найдено · есть {res['suspiciousCount']} подозрительных объектов"})
-                else:
-                    self._send({"type": "toast", "body": f"Проверка завершена ({res.get('scannedObjects', 0)} объектов) — угроз не найдено"})
+                try:
+                    def _prog(phase, pct):
+                        self._send({"type": "av_scan_progress", "phase": phase, "percent": pct})
+                    res = self.antivirus.scan_system(mode, progress_cb=_prog)
+                    self._send({"type": "av_scan_result", **res})
+                    self._send({"type": "av_status", **self.antivirus.get_status()})
+                    self._send({"type": "action_result", "action": action, **res})
+                    if res.get("threatsCount", 0) > 0:
+                        self._send({"type": "toast", "body": f"Найдено угроз: {res['threatsCount']} · подозрительных: {res.get('suspiciousCount', 0)}"})
+                    elif res.get("suspiciousCount", 0) > 0:
+                        self._send({"type": "toast", "body": f"Угроз не найдено · есть {res['suspiciousCount']} подозрительных объектов"})
+                    else:
+                        self._send({"type": "toast", "body": f"Проверка завершена ({res.get('scannedObjects', 0)} объектов) — угроз не найдено"})
+                except Exception as e:
+                    self._send({"type": "action_result", "action": action, "ok": False, "error": str(e)})
             threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "av_scan_path":
             target_path = cmd.get("path", "")
             def _bg():
-                res = self.antivirus.scan_target_path(target_path)
-                self._send({"type": "av_scan_result", **res})
-                self._send({"type": "action_result", "action": action, **res})
-                if not res.get("ok"):
-                    return
-                if res.get("threatsCount", 0) > 0:
-                    self._send({"type": "toast", "body": f"Внимание: найдено угроз {res['threatsCount']}!"})
-                elif res.get("suspiciousCount", 0) > 0:
-                    self._send({"type": "toast", "body": f"Обнаружены подозрительные признаки ({res['suspiciousCount']})"})
-                else:
-                    self._send({"type": "toast", "body": f"Проверено ({res.get('scannedFiles', 1)}) — чисто"})
+                try:
+                    def _prog(phase, pct):
+                        self._send({"type": "av_scan_progress", "phase": phase, "percent": pct})
+                    res = self.antivirus.scan_target_path(target_path, progress_cb=_prog)
+                    self._send({"type": "av_scan_result", **res})
+                    self._send({"type": "action_result", "action": action, **res})
+                    if not res.get("ok"):
+                        return
+                    if res.get("threatsCount", 0) > 0:
+                        self._send({"type": "toast", "body": f"Внимание: найдено угроз {res['threatsCount']}!"})
+                    elif res.get("suspiciousCount", 0) > 0:
+                        self._send({"type": "toast", "body": f"Обнаружены подозрительные признаки ({res['suspiciousCount']})"})
+                    else:
+                        self._send({"type": "toast", "body": f"Проверено ({res.get('scannedFiles', 1)}) — чисто"})
+                except Exception as e:
+                    self._send({"type": "action_result", "action": action, "ok": False, "error": str(e)})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "av_update_rules":
+            def _bg():
+                try:
+                    res = self.antivirus.update_yara_forge_rules()
+                    self._send({"type": "av_status", **self.antivirus.get_status()})
+                    self._send({"type": "action_result", "action": action, **res})
+                    if res.get("ok"):
+                        self._send({"type": "toast", "body": f"База YARA-Forge обновлена: {res.get('rulesCount', 0)} правил"})
+                except Exception as e:
+                    self._send({"type": "action_result", "action": action, "ok": False, "error": str(e)})
             threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "av_quarantine":

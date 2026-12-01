@@ -1,28 +1,38 @@
 # -*- coding: utf-8 -*-
 """
-Гибридный антивирусный модуль SystemHub (офлайн + open-source + ИИ-анализ):
-  - Встроенный движок YARA-X (правила на майнеры, стилеры, ратники, дропперы и отключение защиты)
-  - Статический анализ PE-заголовков и энтропии через pefile (выявление крипторов и опасных WinAPI)
-  - Проверка электронных подписей Windows (Authenticode) с кэшированием
-  - Бесплатная сверка SHA-256 через открытые базы (MalwareBazaar / CIRCL hashlookup) без подписок
-  - Аудит процессов, скрытого планировщика задач, файла hosts и временных папок
-  - Изоляция угроз в Карантин и лёгкий фоновый сторож новых процессов
+Гибридный антивирусный модуль SystemHub на базе проверенных open-source движков и методик:
+  - YARA-X (встроенные правила + автообновляемая открытая база YARA-Forge Core на ~5000+ правил)
+  - Статический анализ PE-заголовков, секций и энтропии через pefile
+  - Поведенческие и форензик-проверки в стиле Neo23x0 Loki / Autoruns:
+      * Маскировка под системные процессы Windows (svchost/lsass/csrss вне C:\\Windows)
+      * Бесфайловые атаки LOLBins (cmdline PowerShell/mshta/certutil/rundll32)
+      * Сетевые C2/Stratum-соединения от неподписанных процессов из Temp/AppData
+      * Перехваты реестра IFEO Debugger, Winlogon Shell/Userinit и автозапуск Run/RunOnce
+      * Аудит скрытых задач Планировщика Windows и системного файла hosts
+  - Бесплатная сверка SHA-256 через CIRCL NSRL и MalwareBazaar + подписи Authenticode
+  - Карантин файлов и фоновый сторож новых процессов
 """
 
 from collections import Counter
+import ctypes
+from ctypes import wintypes
 import hashlib
+import io
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import time
 import urllib.parse
 import urllib.request
 import uuid
+import winreg
+import zipfile
 import psutil
 
-from sys_monitor import PROTECTED_PROCESSES, is_admin
+from sys_monitor import PROTECTED_PROCESSES
 
 try:
     import yara_x
@@ -35,7 +45,8 @@ except Exception:
     pefile = None
 
 
-# Встроенная подборка open-source правил YARA-X с низким уровнем ложных срабатываний
+YARA_FORGE_CORE_URL = "https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-core.zip"
+
 BUILTIN_YARA_RULES = r"""
 rule Crypto_Miner_Behavior {
     meta:
@@ -101,6 +112,19 @@ rule Defense_Tampering_Commands {
         any of them
 }
 
+rule AMSI_ETW_Bypass_Patch {
+    meta:
+        title = "Попытка обойти проверку AMSI/ETW в памяти"
+        severity = "danger"
+    strings:
+        $a1 = "AmsiScanBuffer" ascii wide
+        $a2 = "EtwEventWrite" ascii wide
+        $p1 = "VirtualProtect" ascii wide
+        $p2 = "amsi.dll" nocase ascii wide
+    condition:
+        ($a1 or $a2) and $p1 and $p2
+}
+
 rule Classic_RAT_Signatures {
     meta:
         title = "Сигнатуры удалённого доступа (RAT)"
@@ -162,6 +186,28 @@ RISKY_PATH_HINTS = (
     "\\recycle",
 )
 
+# Системные имена Windows, которые обязаны жить только внутри C:\Windows
+CORE_WINDOWS_BINARIES = {
+    "svchost.exe", "lsass.exe", "csrss.exe", "wininit.exe", "services.exe",
+    "smss.exe", "winlogon.exe", "dwm.exe", "taskhostw.exe", "spoolsv.exe",
+    "conhost.exe", "sihost.exe", "explorer.exe", "lsaiso.exe", "ctfmon.exe",
+}
+
+LOLBIN_EXECUTABLES = {
+    "powershell.exe", "pwsh.exe", "cmd.exe", "mshta.exe", "wscript.exe",
+    "cscript.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe",
+}
+
+LOLBIN_STRONG_RE = re.compile(
+    r"(-encodedcommand|\s-enc\s|frombase64string|downloadstring|downloadfile|"
+    r"invoke-expression|\biex\b|-urlcache|javascript:|vbscript:|/i:http|"
+    r"http[s]?://[^\s]+\.(ps1|bat|vbs|hta|exe|dll)|\\temp\\)",
+    re.IGNORECASE,
+)
+LOLBIN_HIDDEN_RE = re.compile(r"(-windowstyle\s+hidden|\s-w\s+hidden)", re.IGNORECASE)
+
+SUSPICIOUS_C2_PORTS = {1337, 3333, 4444, 5555, 6666, 7777, 8888, 9999, 14444, 31337}
+
 DANGEROUS_IMPORTS = {
     "VirtualAllocEx",
     "WriteProcessMemory",
@@ -176,6 +222,43 @@ DANGEROUS_IMPORTS = {
     "URLDownloadToFileA",
     "URLDownloadToFileW",
 }
+
+
+def _win_verify_trust_embedded(path: str) -> bool:
+    """Мгновенно (~2мс) проверяет встроенную Authenticode-подпись через wintrust.dll."""
+    try:
+        wintrust = ctypes.WinDLL("wintrust.dll", use_last_error=True)
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("Data1", wintypes.ULONG), ("Data2", wintypes.USHORT), ("Data3", wintypes.USHORT), ("Data4", ctypes.c_ubyte * 8)]
+
+        class WINTRUST_FILE_INFO(ctypes.Structure):
+            _fields_ = [("cbStruct", wintypes.DWORD), ("pcwszFilePath", wintypes.LPCWSTR), ("hFile", wintypes.HANDLE), ("pgKnownSubject", ctypes.POINTER(GUID))]
+
+        class WINTRUST_DATA(ctypes.Structure):
+            _fields_ = [
+                ("cbStruct", wintypes.DWORD), ("pPolicyCallbackData", ctypes.c_void_p), ("pSIPClientData", ctypes.c_void_p),
+                ("dwUIChoice", wintypes.DWORD), ("fdwRevocationChecks", wintypes.DWORD), ("dwUnionChoice", wintypes.DWORD),
+                ("pFile", ctypes.POINTER(WINTRUST_FILE_INFO)), ("dwStateAction", wintypes.DWORD), ("hWVTStateData", wintypes.HANDLE),
+                ("pwszURLReference", wintypes.LPCWSTR), ("dwProvFlags", wintypes.DWORD), ("dwUIContext", wintypes.DWORD),
+                ("pSignatureSettings", ctypes.c_void_p),
+            ]
+
+        action_guid = GUID(0x00AAC56B, 0xCD44, 0x11D0, (ctypes.c_ubyte * 8)(0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE))
+        wintrust.WinVerifyTrust.argtypes = [wintypes.HWND, ctypes.POINTER(GUID), ctypes.POINTER(WINTRUST_DATA)]
+        wintrust.WinVerifyTrust.restype = ctypes.c_long
+
+        fi = WINTRUST_FILE_INFO(cbStruct=ctypes.sizeof(WINTRUST_FILE_INFO), pcwszFilePath=path, hFile=None, pgKnownSubject=None)
+        wd = WINTRUST_DATA(
+            cbStruct=ctypes.sizeof(WINTRUST_DATA), dwUIChoice=2, fdwRevocationChecks=0,
+            dwUnionChoice=1, pFile=ctypes.pointer(fi), dwStateAction=1, dwProvFlags=0x00001010,
+        )
+        rc = wintrust.WinVerifyTrust(wintypes.HWND(0), ctypes.byref(action_guid), ctypes.byref(wd))
+        wd.dwStateAction = 2
+        wintrust.WinVerifyTrust(wintypes.HWND(0), ctypes.byref(action_guid), ctypes.byref(wd))
+        return rc == 0
+    except Exception:
+        return False
 
 
 def _shannon_entropy(data: bytes) -> float:
@@ -202,47 +285,101 @@ def _sha256_file(path: str, max_bytes: int = 120 * 1024 * 1024) -> str:
 
 
 class AntivirusEngine:
-    """Локальный сканер YARA-X + PE-анализатор + карантин + фоновый сторож."""
+    """Локальный сканер YARA-X + YARA-Forge + PE-анализатор + поведенческие проверки + карантин."""
 
     def __init__(self, data_dir: str):
         self.data_dir = data_dir
         self.quarantine_dir = os.path.join(data_dir, "quarantine")
         self.quarantine_index = os.path.join(self.quarantine_dir, "index.json")
+        self.yara_forge_path = os.path.join(data_dir, "yara-forge-core.yar")
+        self.yara_meta_path = os.path.join(data_dir, "yara-forge-meta.json")
         self.custom_rules_path = os.path.join(data_dir, "yara_rules.yar")
         os.makedirs(self.quarantine_dir, exist_ok=True)
 
         self._rules = None
         self._rules_count = 0
+        self._yara_forge_updated = ""
         self._sig_cache = {}
+        self._static_cache = {}
         self._hash_cache = {}
         self._seen_pids = set()
         self._alerted_paths = set()
         self._last_guard_check = 0.0
         self._last_scan_report = None
 
-    def _ensure_yara(self):
-        if self._rules is not None:
+    def _ensure_yara(self, force_reload: bool = False):
+        if self._rules is not None and not force_reload:
             return self._rules
         if yara_x is None:
             return None
         try:
-            comp = yara_x.Compiler()
+            comp = yara_x.Compiler(relaxed_re_syntax=True)
+            comp.ignore_invalid_rules(True)
             comp.add_source(BUILTIN_YARA_RULES)
-            rules_count = BUILTIN_YARA_RULES.count("rule ")
-            if os.path.isfile(self.custom_rules_path):
-                try:
-                    with open(self.custom_rules_path, "r", encoding="utf-8", errors="ignore") as f:
-                        extra = f.read().strip()
-                    if extra:
-                        comp.add_source(extra)
-                        rules_count += extra.count("rule ")
-                except Exception:
-                    pass
+            rules_count = BUILTIN_YARA_RULES.count("\nrule ") + 1
+
+            for extra_path in (self.yara_forge_path, self.custom_rules_path):
+                if os.path.isfile(extra_path):
+                    try:
+                        with open(extra_path, "r", encoding="utf-8", errors="ignore") as f:
+                            extra = f.read()
+                        if extra.strip():
+                            comp.add_source(extra)
+                            rules_count += extra.count("\nrule ")
+                    except Exception:
+                        pass
+
             self._rules = comp.build()
             self._rules_count = rules_count
+            if os.path.isfile(self.yara_meta_path):
+                try:
+                    with open(self.yara_meta_path, "r", encoding="utf-8") as mf:
+                        self._yara_forge_updated = json.load(mf).get("updatedAt", "")
+                except Exception:
+                    pass
         except Exception:
             self._rules = None
         return self._rules
+
+    def update_yara_forge_rules(self) -> dict:
+        """Бесплатно скачивает свежую open-source базу правил YARA-Forge Core (~5000 правил, ~1.6 МБ)."""
+        if yara_x is None:
+            return {"ok": False, "error": "Движок YARA-X недоступен"}
+        try:
+            req = urllib.request.Request(YARA_FORGE_CORE_URL, headers={"User-Agent": "SystemHub-AV/1.4"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                zbytes = resp.read()
+            zf = zipfile.ZipFile(io.BytesIO(zbytes))
+            target_member = next((n for n in zf.namelist() if n.endswith(".yar")), None)
+            if not target_member:
+                return {"ok": False, "error": "В архиве YARA-Forge не найден .yar файл"}
+            yar_text = zf.read(target_member).decode("utf-8", errors="replace")
+
+            # Проверяем компиляцию перед сохранением на диск
+            comp = yara_x.Compiler(relaxed_re_syntax=True)
+            comp.ignore_invalid_rules(True)
+            comp.add_source(BUILTIN_YARA_RULES)
+            comp.add_source(yar_text)
+            built = comp.build()
+
+            with open(self.yara_forge_path, "w", encoding="utf-8") as out:
+                out.write(yar_text)
+            updated_at = time.strftime("%d.%m.%Y %H:%M")
+            with open(self.yara_meta_path, "w", encoding="utf-8") as mf:
+                json.dump({"updatedAt": updated_at, "rules": yar_text.count("\nrule ")}, mf)
+
+            self._rules = built
+            self._rules_count = BUILTIN_YARA_RULES.count("\nrule ") + 1 + yar_text.count("\nrule ")
+            self._yara_forge_updated = updated_at
+            self._static_cache.clear()
+            return {
+                "ok": True,
+                "rulesCount": self._rules_count,
+                "updatedAt": updated_at,
+                "hasForge": True,
+            }
+        except Exception as e:
+            return {"ok": False, "error": f"Не удалось скачать YARA-Forge: {e}"}
 
     def get_status(self) -> dict:
         self._ensure_yara()
@@ -250,13 +387,15 @@ class AntivirusEngine:
         return {
             "yaraReady": self._rules is not None,
             "yaraRulesCount": self._rules_count,
+            "hasYaraForge": os.path.isfile(self.yara_forge_path),
+            "yaraForgeUpdated": self._yara_forge_updated,
             "pefileReady": pefile is not None,
             "quarantineCount": len(quarantine),
             "lastScan": self._last_scan_report,
         }
 
     def _batch_verify_signatures(self, paths: list) -> dict:
-        """Пакетно проверяет электронные подписи Windows (Authenticode) с кэшированием по размеру/mtime."""
+        """Пакетно проверяет электронные подписи (WinVerifyTrust за 2с + Get-AuthenticodeSignature только для каталожных)."""
         results = {}
         to_query = []
         for p in paths:
@@ -267,6 +406,10 @@ class AntivirusEngine:
                 key = (os.path.normcase(p), st.st_size, int(st.st_mtime))
                 if key in self._sig_cache:
                     results[p] = self._sig_cache[key]
+                elif _win_verify_trust_embedded(p):
+                    sig_obj = {"signed": True, "status": "Valid", "signer": "Проверенная подпись"}
+                    self._sig_cache[key] = sig_obj
+                    results[p] = sig_obj
                 else:
                     to_query.append((p, key))
             except Exception:
@@ -275,9 +418,8 @@ class AntivirusEngine:
         if not to_query:
             return results
 
-        # Запрашиваем батчами до 35 путей за один вызов PowerShell
-        for idx in range(0, len(to_query), 35):
-            chunk = to_query[idx : idx + 35]
+        for idx in range(0, len(to_query), 40):
+            chunk = to_query[idx : idx + 40]
             ps_paths = ",".join("'" + p.replace("'", "''") + "'" for p, _ in chunk)
             ps_cmd = (
                 f"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
@@ -329,7 +471,6 @@ class AntivirusEngine:
             return self._hash_cache[sha256]
 
         out = {"knownClean": False, "knownMalware": False, "malwareTag": "", "source": ""}
-        # 1. CIRCL NSRL (без ключа) — подтверждает официальные системные/популярные файлы
         try:
             req = urllib.request.Request(
                 f"https://hashlookup.circl.lu/lookup/sha256/{sha256}",
@@ -346,7 +487,6 @@ class AntivirusEngine:
         except Exception:
             pass
 
-        # 2. MalwareBazaar abuse.ch (бесплатный публичный endpoint, при недоступности/401 просто пропускается)
         try:
             body = urllib.parse.urlencode({"query": "get_info", "hash": sha256}).encode("utf-8")
             req = urllib.request.Request(
@@ -368,33 +508,26 @@ class AntivirusEngine:
         return out
 
     def _scan_yara_and_pe(self, path: str, max_bytes: int = 35 * 1024 * 1024) -> dict:
-        """Выполняет YARA-X скан и статический анализ PE-заголовков/энтропии."""
+        """Выполняет YARA-X скан и статический анализ PE-заголовков/энтропии с кэшированием."""
+        empty = {"yaraHits": [], "suspiciousApis": [], "entropyMax": 0.0, "packedWarning": False, "scriptSnippet": "", "sha256": ""}
+        try:
+            st = os.stat(path)
+            if st.st_size == 0 or st.st_size > max_bytes:
+                return empty
+            cache_key = (os.path.normcase(path), st.st_size, int(st.st_mtime))
+            if cache_key in self._static_cache:
+                return self._static_cache[cache_key]
+            with open(path, "rb") as f:
+                data = f.read(max_bytes)
+        except Exception:
+            return empty
+
+        sha256 = hashlib.sha256(data).hexdigest()
         yara_hits = []
         suspicious_apis = []
         max_entropy = 0.0
         packed_warning = False
         script_snippet = ""
-
-        try:
-            sz = os.path.getsize(path)
-            if sz == 0 or sz > max_bytes:
-                return {
-                    "yaraHits": [],
-                    "suspiciousApis": [],
-                    "entropyMax": 0.0,
-                    "packedWarning": False,
-                    "scriptSnippet": "",
-                }
-            with open(path, "rb") as f:
-                data = f.read(max_bytes)
-        except Exception:
-            return {
-                "yaraHits": [],
-                "suspiciousApis": [],
-                "entropyMax": 0.0,
-                "packedWarning": False,
-                "scriptSnippet": "",
-            }
 
         rules = self._ensure_yara()
         if rules is not None:
@@ -402,10 +535,18 @@ class AntivirusEngine:
                 res = rules.scan(data)
                 for mr in res.matching_rules:
                     meta = {k: v for k, v in getattr(mr, "metadata", [])}
+                    score_meta = meta.get("score")
+                    # Пропускаем слишком слабые информационные правила из YARA-Forge (< 60), чтобы не плодить шум
+                    if isinstance(score_meta, (int, float)) and score_meta < 60:
+                        continue
+                    title = meta.get("title") or meta.get("description") or mr.identifier
+                    sev = meta.get("severity")
+                    if not sev:
+                        sev = "danger" if (isinstance(score_meta, (int, float)) and score_meta >= 75) else "suspicious"
                     yara_hits.append({
                         "rule": mr.identifier,
-                        "title": meta.get("title", mr.identifier),
-                        "severity": meta.get("severity", "suspicious"),
+                        "title": str(title)[:95],
+                        "severity": sev,
                     })
             except Exception:
                 pass
@@ -442,16 +583,19 @@ class AntivirusEngine:
                     except Exception:
                         pass
 
-        return {
-            "yaraHits": yara_hits,
+        result = {
+            "yaraHits": yara_hits[:8],
             "suspiciousApis": suspicious_apis[:10],
             "entropyMax": max_entropy,
             "packedWarning": packed_warning,
             "scriptSnippet": script_snippet,
+            "sha256": sha256,
         }
+        self._static_cache[cache_key] = result
+        return result
 
     def analyze_single_file(self, path: str, sig_info: dict = None, check_hash_db: bool = True) -> dict:
-        """Глубокий анализ одного файла: подпись, YARA-X, PE-структура, SHA-256."""
+        """Глубокий анализ одного файла: подпись, YARA-X/Forge, PE-структура, SHA-256."""
         if not os.path.isfile(path):
             return {"ok": False, "error": "Файл не найден"}
 
@@ -459,24 +603,31 @@ class AntivirusEngine:
             sig_info = self._batch_verify_signatures([path]).get(path, {"signed": False, "status": "Unknown", "signer": ""})
 
         static = self._scan_yara_and_pe(path)
-        sha256 = _sha256_file(path)
+        sha256 = static.get("sha256") or _sha256_file(path)
         hash_info = self._lookup_sha256_open_db(sha256) if check_hash_db else {"knownClean": False, "knownMalware": False}
 
         score = 0
         reasons = []
         low_path = os.path.normcase(path)
+        fname_low = os.path.basename(low_path)
         in_risky_dir = any(h in low_path for h in RISKY_PATH_HINTS)
+        win_dir = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows"))
+
+        # Проверка маскировки под системные имена Windows (Loki heuristic)
+        if fname_low in CORE_WINDOWS_BINARIES and not low_path.startswith(win_dir):
+            score += 85
+            reasons.append(f"Маскировка под системный процесс Windows ({fname_low} вне C:\\Windows)")
 
         if hash_info.get("knownMalware"):
             score += 95
             reasons.append(f"Найден в базе угроз MalwareBazaar ({hash_info.get('malwareTag')})")
 
-        for hit in static["yaraHits"]:
+        for hit in static["yaraHits"][:4]:
             if hit["severity"] == "danger":
                 score += 65
             else:
                 score += 35
-            reasons.append(f"YARA-X: {hit['title']}")
+            reasons.append(f"YARA: {hit['title']}")
 
         if not sig_info.get("signed") and not hash_info.get("knownClean"):
             if in_risky_dir:
@@ -531,7 +682,7 @@ class AntivirusEngine:
             "reasons": reasons or ["Подозрительных признаков не обнаружено"],
         }
 
-    def scan_target_path(self, target_path: str) -> dict:
+    def scan_target_path(self, target_path: str, progress_cb=None) -> dict:
         """Сканирует один файл или папку (до 250 исполняемых/скриптовых файлов)."""
         clean_path = (target_path or "").strip().strip('"')
         if not clean_path or not os.path.exists(clean_path):
@@ -539,6 +690,8 @@ class AntivirusEngine:
 
         t0 = time.monotonic()
         if os.path.isfile(clean_path):
+            if progress_cb:
+                progress_cb("Анализ файла (YARA + PE + подпись)…", 45)
             res = self.analyze_single_file(clean_path, check_hash_db=True)
             findings = [res] if res.get("ok") else []
             return {
@@ -550,8 +703,11 @@ class AntivirusEngine:
                 "suspiciousCount": sum(1 for f in findings if f["level"] == "suspicious"),
                 "findings": findings,
                 "durationSec": round(time.monotonic() - t0, 2),
+                "timestamp": time.strftime("%H:%M:%S"),
             }
 
+        if progress_cb:
+            progress_cb("Сбор файлов в папке…", 15)
         candidates = []
         for root, _, files in os.walk(clean_path):
             for fname in files:
@@ -562,11 +718,12 @@ class AntivirusEngine:
             if len(candidates) >= 250:
                 break
 
+        if progress_cb:
+            progress_cb(f"Проверка подписей и YARA ({len(candidates)} файлов)…", 50)
         sigs = self._batch_verify_signatures(candidates)
         findings = []
         for fp in candidates:
             info = sigs.get(fp, {"signed": False, "status": "Unknown", "signer": ""})
-            # В папках: быстрый YARA+PE для всех, но онлайн хэш-чек только для подозрительных, чтобы не тормозить
             res = self.analyze_single_file(fp, sig_info=info, check_hash_db=False)
             if res.get("ok") and res["level"] != "safe":
                 if not info.get("signed"):
@@ -594,6 +751,7 @@ class AntivirusEngine:
             "suspiciousCount": sum(1 for f in findings if f["level"] == "suspicious"),
             "findings": findings[:50],
             "durationSec": round(time.monotonic() - t0, 2),
+            "timestamp": time.strftime("%H:%M:%S"),
         }
 
     def _audit_hosts_file(self) -> list:
@@ -646,6 +804,181 @@ class AntivirusEngine:
             })
         return issues
 
+    def _audit_registry_hijacks(self) -> list:
+        """Быстрая проверка реестра (IFEO Debugger, Winlogon Shell/Userinit, RunOnce/Run в Temp) через winreg."""
+        issues = []
+
+        # 1. IFEO (Image File Execution Options) — подмена taskmgr/sethc/utilman/cmd
+        ifeo_path = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, ifeo_path) as base:
+                idx = 0
+                while True:
+                    try:
+                        sub_name = winreg.EnumKey(base, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    try:
+                        with winreg.OpenKey(base, sub_name) as sub:
+                            dbg, _ = winreg.QueryValueEx(sub, "Debugger")
+                            dbg_str = str(dbg or "").strip()
+                            if dbg_str and "vsjitdebugger" not in dbg_str.lower():
+                                issues.append({
+                                    "kind": "registry",
+                                    "name": f"IFEO перехват: {sub_name}",
+                                    "path": f"HKLM\\...\\{sub_name} -> {dbg_str}",
+                                    "level": "danger",
+                                    "riskScore": 85,
+                                    "signed": False,
+                                    "reasons": [f"В реестре назначен отладчик-перехватчик: {dbg_str}"],
+                                    "canQuarantine": False,
+                                })
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+        # 2. Winlogon Shell / Userinit
+        winlogon_path = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, winlogon_path) as wl:
+                try:
+                    shell_val, _ = winreg.QueryValueEx(wl, "Shell")
+                    if shell_val and os.path.basename(str(shell_val).strip().lower()) != "explorer.exe":
+                        issues.append({
+                            "kind": "registry",
+                            "name": "Winlogon Shell подменён",
+                            "path": f"Shell = {shell_val}",
+                            "level": "danger",
+                            "riskScore": 85,
+                            "signed": False,
+                            "reasons": [f"Системная оболочка Windows изменена на: {shell_val}"],
+                            "canQuarantine": False,
+                        })
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+        # 3. Run / RunOnce в HKCU и HKLM — ищем запуск из Temp / скрытые скрипты
+        run_keys = [
+            (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKCU Run"),
+            (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\RunOnce", "HKCU RunOnce"),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKLM Run"),
+        ]
+        for hive, subkey, label in run_keys:
+            try:
+                with winreg.OpenKey(hive, subkey) as k:
+                    i = 0
+                    while True:
+                        try:
+                            vname, vdata, _ = winreg.EnumValue(k, i)
+                            i += 1
+                        except OSError:
+                            break
+                        cmd_str = str(vdata or "")
+                        low_cmd = cmd_str.lower()
+                        is_strong = bool(LOLBIN_STRONG_RE.search(cmd_str))
+                        if any(h in low_cmd for h in ("\\temp\\", "\\users\\public\\")) or is_strong or LOLBIN_HIDDEN_RE.search(cmd_str):
+                            issues.append({
+                                "kind": "registry",
+                                "name": f"Автозапуск ({label}): {vname}",
+                                "path": cmd_str[:220],
+                                "level": "danger" if is_strong else "suspicious",
+                                "riskScore": 75 if is_strong else 45,
+                                "signed": False,
+                                "reasons": ["Подозрительная команда или запуск из временной папки в реестре автозапуска"],
+                                "canQuarantine": False,
+                            })
+            except OSError:
+                continue
+
+        return issues
+
+    def _audit_lolbins_and_c2(self, sigs: dict) -> list:
+        """Ловит бесфайловые атаки LOLBins (PowerShell/mshta/certutil) и подозрительные C2-порты."""
+        issues = []
+        seen_cmds = set()
+
+        for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
+            try:
+                pname = (proc.info.get("name") or "").lower()
+                if pname not in LOLBIN_EXECUTABLES:
+                    continue
+                cmdline_list = proc.info.get("cmdline") or []
+                if len(cmdline_list) <= 1:
+                    continue
+                full_cmd = " ".join(str(x) for x in cmdline_list)
+                is_strong = bool(LOLBIN_STRONG_RE.search(full_cmd))
+                is_hidden = bool(LOLBIN_HIDDEN_RE.search(full_cmd))
+                if is_strong or is_hidden:
+                    sig_key = full_cmd[:160]
+                    if sig_key in seen_cmds:
+                        continue
+                    seen_cmds.add(sig_key)
+                    issues.append({
+                        "kind": "lolbin",
+                        "name": f"Скрипт в фоне ({proc.info.get('name')})" if not is_strong else f"Опасный скрипт ({proc.info.get('name')})",
+                        "path": proc.info.get("exe") or pname,
+                        "scriptSnippet": full_cmd[:1200],
+                        "pids": [proc.info["pid"]],
+                        "level": "danger" if is_strong else "suspicious",
+                        "riskScore": 82 if is_strong else 42,
+                        "signed": True,
+                        "signer": "Системный интерпретатор (аргументы запуска)",
+                        "reasons": [
+                            f"Опасный URL/Base64/загрузчик в аргументах: {full_cmd[:130]}…"
+                            if is_strong
+                            else f"Скрытый запуск процесса без окна: {full_cmd[:130]}…"
+                        ],
+                        "canQuarantine": False,
+                    })
+            except Exception:
+                continue
+
+        # Проверка исходящих соединений от неподписанных программ из Temp/AppData/ProgramData
+        try:
+            pid_to_exe = {}
+            for proc in psutil.process_iter(["pid", "exe"]):
+                if proc.info.get("exe"):
+                    pid_to_exe[proc.info["pid"]] = proc.info["exe"]
+
+            seen_net = set()
+            for conn in psutil.net_connections(kind="inet"):
+                if conn.status != "ESTABLISHED" or not conn.raddr or not conn.pid:
+                    continue
+                rport = getattr(conn.raddr, "port", 0)
+                rip = getattr(conn.raddr, "ip", "")
+                if rip.startswith(("127.", "192.168.", "10.")):
+                    continue
+                exe_path = pid_to_exe.get(conn.pid, "")
+                if not exe_path or exe_path in seen_net:
+                    continue
+                sig = sigs.get(exe_path, {})
+                in_risky = any(h in os.path.normcase(exe_path) for h in RISKY_PATH_HINTS)
+                if rport in SUSPICIOUS_C2_PORTS or (not sig.get("signed") and in_risky):
+                    seen_net.add(exe_path)
+                    issues.append({
+                        "kind": "network_c2",
+                        "name": f"Сеть: {os.path.basename(exe_path)} → {rip}:{rport}",
+                        "path": exe_path,
+                        "pids": [conn.pid],
+                        "level": "danger" if rport in SUSPICIOUS_C2_PORTS else "suspicious",
+                        "riskScore": 75 if rport in SUSPICIOUS_C2_PORTS else 42,
+                        "signed": bool(sig.get("signed")),
+                        "signer": sig.get("signer", ""),
+                        "reasons": [
+                            f"Исходящее соединение на порт {rport}" if rport in SUSPICIOUS_C2_PORTS
+                            else f"Неподписанная программа из пользовательской папки держит сеть ({rip}:{rport})"
+                        ],
+                        "canQuarantine": not os.path.normcase(exe_path).startswith(os.path.normcase(r"C:\Windows")),
+                    })
+        except Exception:
+            pass
+
+        return issues
+
     def _audit_scheduled_tasks(self) -> list:
         """Ищет подозрительные задачи Планировщика Windows с запуском из Temp/AppData или PowerShell -enc."""
         issues = []
@@ -688,7 +1021,7 @@ class AntivirusEngine:
                 elif any(h in full for h in ("-w hidden", "windowstyle hidden")):
                     score += 35
                     reasons.append("Задача запускает скрытое окно без уведомления")
-                if score >= 45:
+                if score >= 35:
                     issues.append({
                         "kind": "task",
                         "name": f"Задача: {t.get('Name')}",
@@ -704,12 +1037,16 @@ class AntivirusEngine:
             pass
         return issues
 
-    def scan_system(self, mode: str = "quick") -> dict:
-        """Комплексный аудит ПК: процессы, подписи, YARA-X, планировщик задач, hosts (+ Temp/Загрузки в deep)."""
+    def scan_system(self, mode: str = "quick", progress_cb=None) -> dict:
+        """Комплексный аудит ПК: процессы, маскировка, LOLBins, C2, YARA, реестр IFEO, планировщик, hosts."""
         t0 = time.monotonic()
         findings = []
         seen_paths = set()
         proc_map = {}
+        win_dir = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows"))
+
+        if progress_cb:
+            progress_cb("Сбор активных процессов…", 12)
 
         for proc in psutil.process_iter(["pid", "name", "exe"]):
             try:
@@ -718,17 +1055,21 @@ class AntivirusEngine:
                 if not exe or not os.path.isfile(exe):
                     continue
                 low_name = pname.lower()
-                if low_name in PROTECTED_PROCESSES:
-                    continue
                 norm_exe = os.path.normcase(exe)
+                # Не пропускаем системное имя, если exe лежит ВНЕ папки Windows (проверка маскировки!)
+                if low_name in PROTECTED_PROCESSES and norm_exe.startswith(win_dir):
+                    continue
+                if low_name in ("systemhub.exe", "systemhub-daemon.exe"):
+                    continue
                 seen_paths.add(exe)
                 proc_map.setdefault(norm_exe, []).append((proc.info["pid"], pname))
             except Exception:
                 continue
 
         target_list = list(seen_paths)
-        # При глубокой проверке добавляем файлы из Temp и Загрузок
         if mode == "deep":
+            if progress_cb:
+                progress_cb("Сбор файлов из Temp и Загрузок…", 24)
             extra_dirs = [
                 os.environ.get("TEMP"),
                 os.path.join(os.path.expanduser("~"), "Downloads"),
@@ -745,7 +1086,13 @@ class AntivirusEngine:
                     if len(target_list) >= 240:
                         break
 
+        if progress_cb:
+            progress_cb(f"Проверка подписей ({len(target_list)} объектов)…", 42)
         sigs = self._batch_verify_signatures(target_list)
+
+        if progress_cb:
+            progress_cb("Сканирование движком YARA-X и PE-анализ…", 65)
+
         checked_paths = set()
         for fp in target_list:
             norm = os.path.normcase(fp)
@@ -755,40 +1102,52 @@ class AntivirusEngine:
             sig = sigs.get(fp, {"signed": False, "status": "Unknown", "signer": ""})
             in_risky = any(h in norm for h in RISKY_PATH_HINTS)
 
-            # Быстрая оптимизация: подписанные файлы не из рискованных папок быстро проверяем только на YARA
             if sig.get("signed") and not in_risky:
                 static = self._scan_yara_and_pe(fp, max_bytes=16 * 1024 * 1024)
                 if not static["yaraHits"]:
                     continue
 
-            res = self.analyze_single_file(fp, sig_info=sig, check_hash_db=(mode == "deep" and not sig.get("signed")))
-            if not res.get("ok"):
+            res = self.analyze_single_file(fp, sig_info=sig, check_hash_db=False)
+            if not res.get("ok") or res["level"] == "safe":
                 continue
 
             pids_for_exe = proc_map.get(norm, [])
             is_running = len(pids_for_exe) > 0
-            # Отсекаем совсем мелкий шум (просто неподписанный обычный софт без YARA/API)
-            if res["level"] == "safe":
-                continue
-
-            is_sys_protected = norm.startswith(os.path.normcase(r"C:\Windows\System32")) or os.path.basename(norm) in PROTECTED_PROCESSES
+            is_sys_protected = norm.startswith(os.path.normcase(r"C:\Windows\System32")) or (
+                os.path.basename(norm) in PROTECTED_PROCESSES and norm.startswith(win_dir)
+            )
             res["kind"] = "process" if is_running else "file"
             res["isRunning"] = is_running
             res["pids"] = [pid for pid, _ in pids_for_exe]
             res["canQuarantine"] = not is_sys_protected
             findings.append(res)
 
+        if progress_cb:
+            progress_cb("Аудит LOLBins, сети C2, реестра, задач и hosts…", 85)
+
+        findings.extend(self._audit_lolbins_and_c2(sigs))
+        findings.extend(self._audit_registry_hijacks())
         findings.extend(self._audit_hosts_file())
         findings.extend(self._audit_scheduled_tasks())
         findings.sort(key=lambda x: x.get("riskScore", 0), reverse=True)
+
+        # Убираем дубликаты по пути/имени
+        deduped = []
+        seen_ids = set()
+        for item in findings:
+            uid = (item.get("kind"), item.get("path") or item.get("name"))
+            if uid in seen_ids:
+                continue
+            seen_ids.add(uid)
+            deduped.append(item)
 
         report = {
             "ok": True,
             "mode": mode,
             "scannedObjects": len(checked_paths),
-            "threatsCount": sum(1 for f in findings if f["level"] == "danger"),
-            "suspiciousCount": sum(1 for f in findings if f["level"] == "suspicious"),
-            "findings": findings[:60],
+            "threatsCount": sum(1 for f in deduped if f["level"] == "danger"),
+            "suspiciousCount": sum(1 for f in deduped if f["level"] == "suspicious"),
+            "findings": deduped[:60],
             "durationSec": round(time.monotonic() - t0, 2),
             "timestamp": time.strftime("%H:%M:%S"),
         }
@@ -796,7 +1155,7 @@ class AntivirusEngine:
         return report
 
     def check_background_guard(self, enabled: bool) -> list:
-        """Лёгкий фоновый сторож: следит только за новыми процессами без подписи в Temp/AppData."""
+        """Лёгкий фоновый сторож: следит за новыми неподписанными процессами из Temp/AppData и маскировкой."""
         if not enabled:
             self._seen_pids.clear()
             return []
@@ -815,6 +1174,7 @@ class AntivirusEngine:
         if not new_pids:
             return []
 
+        win_dir = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows"))
         alerts = []
         for pid in list(new_pids)[:12]:
             try:
@@ -825,10 +1185,10 @@ class AntivirusEngine:
                 norm = os.path.normcase(exe)
                 if norm in self._alerted_paths:
                     continue
-                if (p.name() or "").lower() in PROTECTED_PROCESSES:
-                    continue
+                pname_low = (p.name() or "").lower()
                 in_risky = any(h in norm for h in RISKY_PATH_HINTS)
-                if not in_risky:
+                masquerade = pname_low in CORE_WINDOWS_BINARIES and not norm.startswith(win_dir)
+                if not in_risky and not masquerade:
                     continue
                 res = self.analyze_single_file(exe, check_hash_db=False)
                 if res.get("ok") and not res.get("signed") and res["level"] in ("suspicious", "danger"):
@@ -868,10 +1228,10 @@ class AntivirusEngine:
 
         norm_target = os.path.normcase(os.path.abspath(clean_path))
         fname_low = os.path.basename(clean_path).lower()
-        if fname_low in PROTECTED_PROCESSES or norm_target.startswith(os.path.normcase(r"C:\Windows\System32")):
+        win_dir = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows"))
+        if norm_target.startswith(win_dir) or fname_low in ("systemhub.exe", "systemhub-daemon.exe"):
             return {"ok": False, "error": "Системный компонент Windows защищён от карантина"}
 
-        # Завершаем процессы, запущенные именно с этого пути
         for proc in psutil.process_iter(["pid", "exe"]):
             try:
                 pexe = proc.info.get("exe")
@@ -907,7 +1267,6 @@ class AntivirusEngine:
         return {"ok": True, "id": qid, "items": items}
 
     def restore_quarantine(self, qid: str) -> dict:
-        """Восстанавливает файл из карантина на исходное место."""
         items = self.list_quarantine()
         target = next((x for x in items if x["id"] == qid), None)
         if not target:
@@ -925,7 +1284,6 @@ class AntivirusEngine:
         return {"ok": True, "items": remaining}
 
     def delete_quarantine(self, qid: str) -> dict:
-        """Удаляет изолированный файл из карантина навсегда."""
         items = self.list_quarantine()
         target = next((x for x in items if x["id"] == qid), None)
         if target and os.path.isfile(target.get("vaultPath", "")):

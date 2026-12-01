@@ -274,6 +274,8 @@ function startPythonDaemon() {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-status', msg);
         } else if (msg.type === 'av_scan_result') {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-scan', msg);
+        } else if (msg.type === 'av_scan_progress') {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-progress', msg);
         } else if (msg.type === 'av_quarantine') {
           latestAvQuarantine = msg.items || [];
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:av-quarantine', latestAvQuarantine);

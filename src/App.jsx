@@ -84,7 +84,9 @@ export default function App() {
   const [avScanResult, setAvScanResult] = useState(null);
   const [avQuarantine, setAvQuarantine] = useState([]);
   const [avAlerts, setAvAlerts] = useState([]);
-  const [avScanning, setAvScanning] = useState(false);
+  const [avScanMode, setAvScanMode] = useState(null);
+  const [avProgress, setAvProgress] = useState(null);
+  const [avUpdatingRules, setAvUpdatingRules] = useState(false);
   const [avAiVerdicts, setAvAiVerdicts] = useState({});
   const [avAiLoadingTarget, setAvAiLoadingTarget] = useState(null);
 
@@ -189,7 +191,11 @@ export default function App() {
       if (res?.action === 'scan_junk') setScanningJunk(false);
       if (res?.action === 'clean_junk') setCleaningJunk(false);
       if (res?.action === 'analyze_disk') setAnalyzingDisk(false);
-      if (res?.action === 'av_scan_system' || res?.action === 'av_scan_path') setAvScanning(false);
+      if (res?.action === 'av_scan_system' || res?.action === 'av_scan_path') {
+        setAvScanMode(null);
+        setAvProgress(null);
+      }
+      if (res?.action === 'av_update_rules') setAvUpdatingRules(false);
       if (res?.ok === false && res?.error) showToast(res.error);
     });
     const u7 = api.onAppSettings((s) => s && setAppSettings((p) => ({ ...p, ...s })));
@@ -238,7 +244,8 @@ export default function App() {
     });
     const u19 = api.onAvStatus?.((st) => setAvStatus(st || null));
     const u20 = api.onAvScanResult?.((res) => {
-      setAvScanning(false);
+      setAvScanMode(null);
+      setAvProgress(null);
       if (res?.ok) setAvScanResult(res);
     });
     const u21 = api.onAvQuarantine?.((items) => setAvQuarantine(items || []));
@@ -255,12 +262,15 @@ export default function App() {
         showToast(res.error);
       }
     });
+    const u24 = api.onAvProgress?.((p) => {
+      if (p?.phase) setAvProgress({ phase: p.phase, percent: p.percent ?? 0 });
+    });
 
     api.requestAll();
     api.requestAppSettings();
 
     return () => {
-      [u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u17, u18, u19, u20, u21, u22, u23].forEach((fn) => fn?.());
+      [u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u17, u18, u19, u20, u21, u22, u23, u24].forEach((fn) => fn?.());
     };
   }, [showToast]);
 
@@ -686,28 +696,38 @@ export default function App() {
               avAlerts={avAlerts}
               avAiVerdicts={avAiVerdicts}
               avAiLoadingTarget={avAiLoadingTarget}
-              scanning={avScanning}
+              scanningMode={avScanMode}
+              avProgress={avProgress}
+              updatingRules={avUpdatingRules}
               config={config}
               isAdmin={isAdmin}
               onScanSystem={(mode) => {
-                setAvScanning(true);
+                setAvScanMode(mode);
+                setAvProgress({ phase: 'Запуск проверки…', percent: 5 });
                 window.systemHub?.avScanSystem?.(mode);
               }}
               onScanPath={(targetPath) => {
-                setAvScanning(true);
+                setAvScanMode('path');
+                setAvProgress({ phase: 'Анализ выбранного объекта…', percent: 15 });
                 window.systemHub?.avScanPath?.(targetPath);
+              }}
+              onUpdateRules={() => {
+                setAvUpdatingRules(true);
+                window.systemHub?.avUpdateRules?.();
               }}
               onPickFile={async () => {
                 const picked = await window.systemHub?.pickAvTarget?.('file');
                 if (picked) {
-                  setAvScanning(true);
+                  setAvScanMode('path');
+                  setAvProgress({ phase: 'Проверка файла…', percent: 20 });
                   window.systemHub?.avScanPath?.(picked);
                 }
               }}
               onPickFolder={async () => {
                 const picked = await window.systemHub?.pickAvTarget?.('folder');
                 if (picked) {
-                  setAvScanning(true);
+                  setAvScanMode('path');
+                  setAvProgress({ phase: 'Сканирование папки…', percent: 15 });
                   window.systemHub?.avScanPath?.(picked);
                 }
               }}
