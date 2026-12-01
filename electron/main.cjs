@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const {
   app,
   BrowserWindow,
@@ -10,6 +10,15 @@ const {
   nativeImage,
   protocol,
 } = require('electron');
+
+function isCurrentProcessAdmin() {
+  try {
+    execFileSync('net.exe', ['session'], { windowsHide: true, stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -55,7 +64,7 @@ const MIME_TYPES = {
 };
 
 const isRelaunch = process.argv.includes('--relaunch');
-let gotLock = app.requestSingleInstanceLock();
+let gotLock = false;
 
 let mainWindow = null;
 let tray = null;
@@ -382,30 +391,56 @@ ipcMain.on('app:set-settings', (_, patch) => {
   if (patch && typeof patch === 'object') saveAppSettings(patch);
 });
 
+let relaunchInProgress = false;
+
 ipcMain.on('app:relaunch-admin', () => {
+  if (relaunchInProgress) return;
+  relaunchInProgress = true;
+
   const exe = process.execPath.replace(/'/g, "''");
-  const argsList = app.isPackaged ? ["'--relaunch'"] : [`'${ROOT_DIR.replace(/'/g, "''")}'`, "'--relaunch'"];
-  const psCmd = `Start-Sleep -Milliseconds 650; Start-Process -FilePath '${exe}' -ArgumentList ${argsList.join(',')} -Verb RunAs`;
+  const argPart = app.isPackaged
+    ? `-ArgumentList '--relaunch'`
+    : `-ArgumentList '${ROOT_DIR.replace(/'/g, "''")}','--relaunch'`;
+  const psCmd = `Start-Process -FilePath '${exe}' ${argPart} -Verb RunAs`;
 
   try {
     app.releaseSingleInstanceLock();
   } catch {}
 
-  spawn('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd], {
-    detached: true,
+  const child = spawn('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd], {
     stdio: 'ignore',
     windowsHide: true,
-  }).unref();
+  });
 
-  isQuitting = true;
-  if (tray) {
-    try { tray.destroy(); } catch {}
-  }
-  sendDaemonCommand({ action: 'quit' });
-  if (daemonProc && !daemonProc.killed) {
-    try { daemonProc.kill(); } catch {}
-  }
-  app.quit();
+  child.on('exit', (code) => {
+    relaunchInProgress = false;
+    if (code === 0) {
+      isQuitting = true;
+      if (tray) {
+        try { tray.destroy(); } catch {}
+      }
+      sendDaemonCommand({ action: 'quit' });
+      if (daemonProc && !daemonProc.killed) {
+        try { daemonProc.kill(); } catch {}
+      }
+      app.exit(0);
+    } else {
+      // Пользователь отменил UAC — остаёмся работать и возвращаем блокировку
+      try {
+        gotLock = app.requestSingleInstanceLock();
+      } catch {}
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('daemon:toast', { body: 'Запуск от имени администратора отменён' });
+      }
+    }
+  });
+
+  child.on('error', () => {
+    relaunchInProgress = false;
+    try {
+      gotLock = app.requestSingleInstanceLock();
+    } catch {}
+  });
 });
 
 ipcMain.on('window:minimize', () => mainWindow?.minimize());
@@ -422,24 +457,42 @@ function bootApp() {
   });
 }
 
-if (gotLock) {
-  bootApp();
-} else if (isRelaunch) {
-  // При перезапуске от имени администратора ждём освобождения блокировки старым процессом
-  let tries = 0;
-  const timer = setInterval(() => {
-    tries += 1;
-    gotLock = app.requestSingleInstanceLock();
-    if (gotLock) {
-      clearInterval(timer);
-      bootApp();
-    } else if (tries >= 15) {
-      clearInterval(timer);
-      app.quit();
-    }
-  }, 250);
-} else {
+function startWithLock() {
+  gotLock = app.requestSingleInstanceLock();
+  if (gotLock) {
+    bootApp();
+    return;
+  }
+
+  // Если пользователь сам нажал «Запуск от имени администратора», когда обычная копия сидела в трее —
+  // админская копия заменяет не-админскую вместо тихого закрытия.
+  if (isCurrentProcessAdmin()) {
+    try {
+      const stopCmd =
+        `$me = ${process.pid}; ` +
+        `Get-Process -Name 'SystemHub','systemhub-daemon' -ErrorAction SilentlyContinue | ` +
+        `Where-Object { $_.Id -ne $me } | Stop-Process -Force -ErrorAction SilentlyContinue`;
+      execFileSync('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', stopCmd], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+    } catch {}
+    setTimeout(() => {
+      gotLock = app.requestSingleInstanceLock();
+      if (gotLock) bootApp();
+      else app.quit();
+    }, 550);
+    return;
+  }
+
   app.quit();
+}
+
+if (isRelaunch) {
+  // После UAC даём старому экземпляру 800 мс на полное закрытие и освобождение сокета Chromium
+  setTimeout(startWithLock, 800);
+} else {
+  startWithLock();
 }
 
 app.on('before-quit', () => {
