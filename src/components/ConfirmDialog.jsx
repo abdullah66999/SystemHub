@@ -2,11 +2,13 @@ import React, { useEffect, useRef, useId } from 'react';
 
 /**
  * Нативный диалог подтверждения (<dialog closedby="any"> + showModal),
- * с возвратом к безопасному действию по умолчанию и fallback для light-dismiss.
+ * защищён через ref от пересоздания слушателей при живом обновлении метрик.
  */
 export function ConfirmDialog({ open, title, message, confirmLabel = 'Подтвердить', danger = true, onConfirm, onCancel }) {
   const dialogRef = useRef(null);
   const titleId = useId();
+  const cbRef = useRef({ onConfirm, onCancel });
+  cbRef.current = { onConfirm, onCancel };
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -26,13 +28,12 @@ export function ConfirmDialog({ open, title, message, confirmLabel = 'Подтв
     const handleClose = () => {
       const val = dlg.returnValue;
       dlg.returnValue = '';
-      if (val === 'confirm') onConfirm?.();
-      else onCancel?.();
+      if (val === 'confirm') cbRef.current.onConfirm?.();
+      else cbRef.current.onCancel?.();
     };
 
     dlg.addEventListener('close', handleClose);
 
-    // Fallback для браузеров без поддержки <dialog closedby="any">
     let cleanupBackdrop = () => {};
     if (!('closedBy' in HTMLDialogElement.prototype)) {
       const outside = (e) => {
@@ -54,7 +55,7 @@ export function ConfirmDialog({ open, title, message, confirmLabel = 'Подтв
       dlg.removeEventListener('close', handleClose);
       cleanupBackdrop();
     };
-  }, [onConfirm, onCancel]);
+  }, []);
 
   return (
     <dialog ref={dialogRef} closedby="any" aria-labelledby={titleId} className="glass-dialog">
@@ -67,13 +68,15 @@ export function ConfirmDialog({ open, title, message, confirmLabel = 'Подтв
         </div>
         <form method="dialog" className="flex items-center justify-end gap-2.5 pt-1">
           <button
-            value="cancel"
+            type="button"
             autoFocus
+            onClick={() => dialogRef.current?.close('cancel')}
             className="px-4 py-2 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[13px] font-semibold ios-spring cursor-pointer"
           >
             Отмена
           </button>
           <button
+            type="submit"
             value="confirm"
             className={`px-5 py-2 rounded-full text-[13px] font-semibold ios-spring cursor-pointer ${
               danger ? 'bg-[#FF3B30] text-white' : 'bg-[var(--text-primary)] text-[var(--bg-base)]'

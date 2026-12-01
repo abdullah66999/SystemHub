@@ -1,13 +1,13 @@
 {
   "name": "system-hub",
-  "version": "1.1.0",
-  "description": "SystemHub — мониторинг ПК, чистка ОЗУ, автозагрузка, удаление встроенных приложений и безопасные твики Windows в стиле Apple Liquid Glass",
+  "version": "1.2.0",
+  "description": "SystemHub — мониторинг ПК, чистка ОЗУ/Standby, автозагрузка с планировщиком, Анти-ИИ твики, анализатор диска, пинг-радар и Gemini ИИ в стиле Apple Liquid Glass",
   "author": "Fozzi",
   "main": "electron/main.cjs",
   "scripts": {
     "dev:vite": "vite",
     "build": "vite build",
-    "build:backend": "python -m PyInstaller --noconfirm --clean --onedir --console --name systemhub-daemon --distpath backend-dist --workpath build-py --specpath build-py --paths backend --hidden-import=psutil --exclude-module=rembg --exclude-module=onnxruntime --exclude-module=scipy --exclude-module=skimage --exclude-module=numba --exclude-module=llvmlite --exclude-module=pandas --exclude-module=playwright --exclude-module=torch --exclude-module=gradio --exclude-module=fastapi --exclude-module=uvicorn --exclude-module=sqlalchemy --exclude-module=tkinter --exclude-module=PIL --exclude-module=numpy backend/daemon.py",
+    "build:backend": "python -m PyInstaller --noconfirm --clean --onedir --console --name systemhub-daemon --distpath backend-dist --workpath build-py --specpath build-py --paths backend --hidden-import=psutil --hidden-import=google.genai --hidden-import=pydantic --hidden-import=httpx --collect-submodules=google.genai --collect-submodules=pydantic --collect-submodules=pydantic_core --exclude-module=rembg --exclude-module=onnxruntime --exclude-module=scipy --exclude-module=skimage --exclude-module=numba --exclude-module=llvmlite --exclude-module=pandas --exclude-module=playwright --exclude-module=torch --exclude-module=gradio --exclude-module=fastapi --exclude-module=uvicorn --exclude-module=sqlalchemy --exclude-module=tkinter --exclude-module=PIL --exclude-module=numpy backend/daemon.py",
     "dist:win": "npm run build && electron-builder --win nsis --publish never",
     "start": "electron .",
     "dev": "concurrently -k \"vite\" \"electron .\""

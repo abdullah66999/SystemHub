@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
-import { RotateCcw, ShieldAlert } from 'lucide-react';
-import { AppleSwitch } from './AppleSwitch.jsx';
+import { RotateCcw, ShieldAlert, Lock } from 'lucide-react';
 import { GlassTooltip } from './GlassTooltip.jsx';
 import { ConfirmDialog } from './ConfirmDialog.jsx';
 
@@ -8,12 +7,13 @@ const CATEGORIES = [
   { id: 'all', label: 'Все' },
   { id: 'gaming', label: 'Игры' },
   { id: 'network', label: 'Сеть' },
+  { id: 'ai', label: 'Анти-ИИ' },
   { id: 'privacy', label: 'Приватность' },
   { id: 'ui', label: 'Интерфейс' },
   { id: 'system', label: 'Система' },
 ];
 
-export function TweaksPanel({ tweaks, isAdmin, onApplyTweak, onRevertAll, onRelaunchAdmin }) {
+export function TweaksPanel({ tweaks, isAdmin, pendingTweakId, onApplyTweak, onRevertAll, onRelaunchAdmin }) {
   const [cat, setCat] = useState('all');
   const [confirmRevert, setConfirmRevert] = useState(false);
 
@@ -23,21 +23,27 @@ export function TweaksPanel({ tweaks, isAdmin, onApplyTweak, onRevertAll, onRela
   return (
     <div className="flex flex-col gap-3.5 pb-4 stagger-reveal">
       <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="inline-flex items-center gap-1 p-1 rounded-2xl liquid-glass">
-          {CATEGORIES.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              onClick={() => setCat(c.id)}
-              className={`px-3.5 py-1.5 rounded-xl text-[12.5px] font-medium ios-spring cursor-pointer ${
-                cat === c.id
-                  ? 'liquid-glass-strong text-[var(--text-primary)] font-semibold'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              {c.label}
-            </button>
-          ))}
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="inline-flex items-center gap-1 p-1 rounded-2xl liquid-glass flex-wrap">
+            {CATEGORIES.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => setCat(c.id)}
+                className={`px-3 py-1.5 rounded-xl text-[12.5px] font-medium ios-spring cursor-pointer ${
+                  cat === c.id
+                    ? 'liquid-glass-strong text-[var(--text-primary)] font-semibold'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {c.label}
+              </button>
+            ))}
+          </div>
+          <GlassTooltip
+            title="Раздел «Анти-ИИ» и системные твики"
+            text="«Анти-ИИ» вырезает Microsoft Copilot, Windows Recall (фоновые скриншоты), Edge AI и ИИ в Блокноте/Paint. Все настройки перед изменением сохраняются в бэкап."
+          />
         </div>
 
         {backupCount > 0 && (
@@ -47,7 +53,8 @@ export function TweaksPanel({ tweaks, isAdmin, onApplyTweak, onRevertAll, onRela
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[12.5px] font-semibold ios-spring cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5 text-[#007AFF]" />
-            Откатить изменения ({backupCount})
+            <span>Откатить изменения ({backupCount})</span>
+            <GlassTooltip title="Откат всех твиков" text="Возвращает все изменённые настройки реестра, служб и питания к значениям, которые были до применения в SystemHub." compact />
           </button>
         )}
       </div>
@@ -56,7 +63,7 @@ export function TweaksPanel({ tweaks, isAdmin, onApplyTweak, onRevertAll, onRela
         <div className="liquid-glass rounded-[20px] px-4 py-2.5 flex items-center justify-between gap-3 text-[12.5px]">
           <span className="inline-flex items-center gap-2 text-[var(--text-secondary)]">
             <ShieldAlert className="w-4 h-4 text-[#FF9500] shrink-0" />
-            Системные твики (HAGS, телеметрия, службы) требуют запуска от имени администратора
+            Системные твики (Анти-ИИ политики, HAGS, телеметрия, сеть) требуют запуска от имени администратора
           </span>
           <button
             type="button"
@@ -70,7 +77,8 @@ export function TweaksPanel({ tweaks, isAdmin, onApplyTweak, onRevertAll, onRela
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {visible.map((t) => {
-          const locked = t.requiresAdmin && !isAdmin;
+          const needsAdminLock = t.requiresAdmin && !isAdmin;
+          const isBusy = pendingTweakId === t.id;
           return (
             <div key={t.id} className="liquid-glass rounded-[24px] p-4 flex flex-col justify-between gap-2.5">
               <div className="flex items-start justify-between gap-2">
@@ -89,14 +97,19 @@ export function TweaksPanel({ tweaks, isAdmin, onApplyTweak, onRevertAll, onRela
                     >
                       {t.risk === 'safe' ? 'Безопасно' : 'Умеренно'}
                     </span>
-                    {t.requiresAdmin && !isAdmin && (
-                      <span className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-[var(--glass-subtle)] text-[var(--text-secondary)]">
-                        Нужен Админ
+                    {needsAdminLock && (
+                      <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-[#FF9500]/12 text-[#c76a00] dark:text-[#fbbf24]">
+                        <Lock className="w-2.5 h-2.5" /> Нужен Админ
                       </span>
                     )}
                     {t.hasBackup && (
                       <span className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-[#007AFF]/12 text-[#007AFF]">
                         Есть бэкап
+                      </span>
+                    )}
+                    {isBusy && (
+                      <span className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-[#007AFF]/15 text-[#007AFF]">
+                        Применение…
                       </span>
                     )}
                   </div>
@@ -108,9 +121,8 @@ export function TweaksPanel({ tweaks, isAdmin, onApplyTweak, onRevertAll, onRela
                     role="switch"
                     aria-label={t.title}
                     checked={Boolean(t.enabled)}
-                    disabled={locked}
-                    onChange={(e) => onApplyTweak(t.id, e.target.checked)}
-                    className={locked ? 'opacity-45 cursor-not-allowed' : 'cursor-pointer'}
+                    onChange={(e) => onApplyTweak(t.id, e.target.checked, needsAdminLock)}
+                    className={needsAdminLock ? 'opacity-65 cursor-pointer' : 'cursor-pointer'}
                     {...{ switch: '' }}
                   />
                 </div>

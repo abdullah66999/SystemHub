@@ -161,9 +161,23 @@ def ping_server_entry(srv: dict, count: int = 4, timeout_ms: int = 1100) -> dict
     return {**srv, "ok": False, "avgMs": None, "minMs": None, "maxMs": None, "jitterMs": None, "lossPct": 100}
 
 
-def ping_all_servers() -> list:
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        return list(pool.map(ping_server_entry, PING_SERVERS))
+def ping_all_servers(custom_servers: list = None) -> list:
+    targets = list(PING_SERVERS)
+    seen_hosts = {s["host"] for s in targets}
+    for cs in (custom_servers or []):
+        h = (cs.get("host") or "").strip()
+        if not h or h in seen_hosts:
+            continue
+        seen_hosts.add(h)
+        targets.append({
+            "id": cs.get("id") or f"custom_{len(targets)}",
+            "name": (cs.get("name") or h).strip(),
+            "host": h,
+            "region": cs.get("region") or "Свой сервер",
+            "custom": True,
+        })
+    with ThreadPoolExecutor(max_workers=min(8, max(2, len(targets)))) as pool:
+        return list(pool.map(ping_server_entry, targets))
 
 
 def _format_link_speed(bps_or_str) -> str:
@@ -314,6 +328,21 @@ $ipif = Get-NetIPInterface -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4
                         band = info.get("wifiBand")
                         if band:
                             info["connectionType"] = f"Wi-Fi {band}"
+
+                    # Детектор активного VPN / прокси-конфликта для игровых пакетов
+                    vpn_found = []
+                    for p in psutil.process_iter(["name"]):
+                        try:
+                            n = p.info.get("name") or ""
+                            if n.lower() in NET_TAG_RULES["vpn"] and n not in vpn_found:
+                                vpn_found.append(n)
+                        except Exception:
+                            continue
+                    ad_low = (ad_desc + " " + ad_name).lower()
+                    tun_iface = any(k in ad_low for k in ("wintun", "wireguard", "tap-", "tun", "vpn", "sing-box", "nekobox"))
+                    info["vpnActive"] = bool(vpn_found or tun_iface)
+                    info["vpnNames"] = vpn_found
+                    info["vpnTunnelRoute"] = tun_iface
         except Exception:
             pass
 
@@ -348,12 +377,15 @@ $ipif = Get-NetIPInterface -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4
             r2 = subprocess.run(["netsh", "wlan", "show", "settings"], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
             txt2 = _decode_console(r2.stdout)
             low = txt2.lower()
-            if f'"{adapter_name.lower()}"' in low or adapter_name.lower() in low:
-                for line in txt2.splitlines():
-                    ll = line.lower()
-                    if adapter_name.lower() in ll and ("auto configuration" in ll or "автонастрой" in ll):
-                        out["wifiAutoConfigEnabled"] = ("enabled" in ll or "включена" in ll)
-                        break
+            ad_low = adapter_name.lower()
+            for line in txt2.splitlines():
+                ll = line.lower()
+                if ad_low in ll and any(k in ll for k in ("автоматической конфигурации", "автонастрой", "auto configuration")):
+                    if "отключен" in ll or "disabled" in ll:
+                        out["wifiAutoConfigEnabled"] = False
+                    elif "включен" in ll or "enabled" in ll:
+                        out["wifiAutoConfigEnabled"] = True
+                    break
         except Exception:
             pass
         return out
@@ -658,3 +690,92 @@ $ipif = Get-NetIPInterface -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4
         except Exception:
             pass
         return {"ok": True, "dnsFlushed": dns_ok}
+
+    def run_bufferbloat_test(self, target_host: str = "1.1.1.1") -> dict:
+        """Проверяет просадку пинга под искусственной загрузкой канала (тест Bufferbloat)."""
+        import threading
+        import urllib.request
+
+        host = (target_host or "1.1.1.1").strip()
+        if not re.match(r"^[a-zA-Z0-9.-]+$", host):
+            host = "1.1.1.1"
+
+        ov = self._last_overview or self.get_network_overview()
+        gw = ov.get("gatewayIp") or ""
+
+        idle_srv = icmp_ping_samples(host, count=6, timeout_ms=900)
+        idle_gw = icmp_ping_samples(gw, count=4, timeout_ms=450) if gw else []
+        if not idle_srv:
+            return {"ok": False, "error": f"Узел {host} не отвечает на ICMP в покое"}
+
+        stop_ev = threading.Event()
+        dl_bytes = [0]
+        dl_lock = threading.Lock()
+        urls = [
+            "https://speed.cloudflare.com/__down?bytes=20000000",
+            "https://speed.cloudflare.com/__down?bytes=20000000",
+        ]
+
+        def _stress_worker(u: str):
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": "SystemHub-Bufferbloat/1.2"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    while not stop_ev.is_set():
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        with dl_lock:
+                            dl_bytes[0] += len(chunk)
+            except Exception:
+                pass
+
+        threads = [threading.Thread(target=_stress_worker, args=(u,), daemon=True) for u in urls]
+        t_start = time.perf_counter()
+        for t in threads:
+            t.start()
+
+        time.sleep(0.35)
+        loaded_srv = icmp_ping_samples(host, count=8, timeout_ms=1100)
+        loaded_gw = icmp_ping_samples(gw, count=4, timeout_ms=550) if gw else []
+        stop_ev.set()
+        elapsed = max(0.5, time.perf_counter() - t_start)
+        for t in threads:
+            t.join(timeout=1.0)
+
+        idle_avg = round(sum(idle_srv) / len(idle_srv))
+        loaded_avg = round(sum(loaded_srv) / len(loaded_srv)) if loaded_srv else idle_avg
+        delta_ms = max(0, loaded_avg - idle_avg)
+        loss_pct = round(((8 - len(loaded_srv)) / 8) * 100)
+        gw_idle = round(sum(idle_gw) / len(idle_gw)) if idle_gw else None
+        gw_loaded = round(sum(loaded_gw) / len(loaded_gw)) if loaded_gw else None
+        load_mbps = round((dl_bytes[0] * 8) / elapsed / 1_000_000, 1)
+
+        if loss_pct >= 15 or delta_ms > 85:
+            grade = "D"
+            verdict = f"Сильный Bufferbloat (+{delta_ms} мс под нагрузкой). Когда дома кто-то качает или смотрит видео, пинг в CS2 резко улетает. Поможет QoS DSCP 46 и ограничение скорости торрентов / SQM в роутере."
+        elif delta_ms > 40:
+            grade = "C"
+            verdict = f"Заметный Bufferbloat (+{delta_ms} мс под нагрузкой). Фоновые загрузки заметно портят джиттер — включите «Турбо-сеть» и избегайте закачек во время катки."
+        elif delta_ms > 18:
+            grade = "B"
+            verdict = f"Умеренный Bufferbloat (+{delta_ms} мс под нагрузкой). Для игры приемлемо, если закрывать торренты."
+        elif delta_ms > 6:
+            grade = "A"
+            verdict = f"Отличная устойчивость канала (+{delta_ms} мс под нагрузкой {load_mbps} Мбит/с). Очереди роутера справляются хорошо."
+        else:
+            grade = "A+"
+            verdict = f"Идеальный канал (+{delta_ms} мс под нагрузкой {load_mbps} Мбит/с). Bufferbloat почти отсутствует."
+
+        return {
+            "ok": True,
+            "host": host,
+            "grade": grade,
+            "idleAvgMs": idle_avg,
+            "loadedAvgMs": loaded_avg,
+            "deltaMs": delta_ms,
+            "lossPct": loss_pct,
+            "gwIdleMs": gw_idle,
+            "gwLoadedMs": gw_loaded,
+            "loadMbps": load_mbps,
+            "verdict": verdict,
+        }

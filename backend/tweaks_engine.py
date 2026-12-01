@@ -1,16 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-Безопасный движок системных твиков Windows 10/11 (лучшее из winutil, optimizerDuck и Winhance).
-Ключевой принцип безопасности:
-  - Читает реальное текущее состояние каждого твика из реестра/служб
+Безопасный движок системных твиков Windows 10/11 (winutil + optimizerDuck + Winhance + Anti-AI).
+Ключевые особенности:
+  - Читает реальное текущее состояние каждого твика из реестра / служб / PowerShell / WinAPI
   - Перед изменением сохраняет оригинальные значения в tweaks-backup.json
-  - Позволяет в один клик откатить как отдельный твик, так и все сделанные изменения
+  - Поддерживает как классические схемы питания (S3), так и Windows 11 Modern Standby (S0 Overlay)
+  - Применяет настройки мыши (raw_mouse) мгновенно без перезагрузки через SystemParametersInfoW
 """
 
+import ctypes
 import json
 import os
+import re
 import subprocess
 import time
+import uuid
 import winreg
 
 HIVES = {
@@ -18,7 +22,60 @@ HIVES = {
     "HKLM": winreg.HKEY_LOCAL_MACHINE,
 }
 
-# Каталог проверенных твиков (без деструктивных изменений ядра)
+# Стандартные GUID планов питания и Windows 11 S0 Power Overlay
+GUID_BALANCED = "381b4222-f694-41f0-9685-ff5bb260df2e"
+GUID_ULTIMATE = "e9a42b02-d5df-448d-aa00-03f14749eb61"
+GUID_HIGH_PERF = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+GUID_OVERLAY_BEST_PERF = "ded574b5-45a0-4f42-8737-46345c09c238"
+GUID_OVERLAY_ZERO = "00000000-0000-0000-0000-000000000000"
+
+GUID_SUB_USB = "2a737441-1930-4402-8d77-b2bebba308a3"
+GUID_USB_SUSPEND = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226"
+GUID_SUB_PROC = "54533251-82be-4824-96c1-47b60b740d00"
+GUID_PROC_MIN = "893dee8e-2bef-41e0-89c6-b55d0929964c"
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+def _to_win_guid(u_str: str) -> _GUID:
+    return _GUID.from_buffer_copy(uuid.UUID(u_str).bytes_le)
+
+
+def _init_powrprof():
+    lib = getattr(ctypes, "windll", None) and getattr(ctypes.windll, "powrprof", None)
+    if not lib:
+        return None
+    try:
+        lib.PowerGetActualOverlayScheme.argtypes = [ctypes.POINTER(_GUID)]
+        lib.PowerGetActualOverlayScheme.restype = ctypes.c_uint32
+        lib.PowerSetActiveOverlayScheme.argtypes = [ctypes.POINTER(_GUID)]
+        lib.PowerSetActiveOverlayScheme.restype = ctypes.c_uint32
+        return lib
+    except Exception:
+        return None
+
+
+_POWRPROF = _init_powrprof()
+
+
+def _decode_out(raw: bytes) -> str:
+    if not raw:
+        return ""
+    for enc in ("utf-8", "cp866", "cp1251"):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            continue
+    return raw.decode("utf-8", errors="ignore")
+
+
 TWEAKS_CATALOG = [
     # === ИГРЫ И ПРОИЗВОДИТЕЛЬНОСТЬ ===
     {
@@ -63,11 +120,45 @@ TWEAKS_CATALOG = [
         "title": "Отключить акселерацию мыши Windows",
         "risk": "safe",
         "requiresAdmin": False,
-        "tip": "Фиксирует линейную передачу 1:1 (MouseSpeed=0), чтобы сенса в шутерах всегда оставалась одинаковой.",
+        "tip": "Фиксирует линейную передачу 1:1 (MouseSpeed=0) и применяет настройку мгновенно без перезагрузки ПК.",
         "steps": [
             {"type": "reg", "hive": "HKCU", "path": r"Control Panel\Mouse", "name": "MouseSpeed", "valType": "sz", "on": "0", "off": "1"},
             {"type": "reg", "hive": "HKCU", "path": r"Control Panel\Mouse", "name": "MouseThreshold1", "valType": "sz", "on": "0", "off": "6"},
             {"type": "reg", "hive": "HKCU", "path": r"Control Panel\Mouse", "name": "MouseThreshold2", "valType": "sz", "on": "0", "off": "10"},
+            {"type": "mouse_spi"},
+        ],
+    },
+    {
+        "id": "ultimate_power",
+        "category": "gaming",
+        "title": "Режим питания «Максимальная производительность»",
+        "risk": "safe",
+        "requiresAdmin": False,
+        "tip": "Активирует схему Ultimate Performance (или штатный режим максимальной производительности Windows 11 на ноутбуках/Modern Standby S0).",
+        "steps": [
+            {"type": "power"},
+        ],
+    },
+    {
+        "id": "cpu_min_100",
+        "category": "gaming",
+        "title": "Не снижать минимальную частоту CPU от сети (100%)",
+        "risk": "moderate",
+        "requiresAdmin": False,
+        "tip": "Выставляет минимальное состояние процессора (PROCTHROTTLEMIN) на 100% от розетки, убирая микрофризы при резких перестрелках.",
+        "steps": [
+            {"type": "power_param", "sub": GUID_SUB_PROC, "setting": GUID_PROC_MIN, "on": 100, "off": 80, "dc": False},
+        ],
+    },
+    {
+        "id": "disable_usb_suspend",
+        "category": "gaming",
+        "title": "Анти-сон USB (мышь, гарнитура, USB Wi-Fi)",
+        "risk": "safe",
+        "requiresAdmin": False,
+        "tip": "Отключает выборочное отключение USB-портов (USB Selective Suspend), чтобы беспроводная мышь, наушники и адаптеры никогда не засыпали на миллисекунды.",
+        "steps": [
+            {"type": "power_param", "sub": GUID_SUB_USB, "setting": GUID_USB_SUSPEND, "on": 0, "off": 1, "dc": True},
         ],
     },
     {
@@ -79,17 +170,6 @@ TWEAKS_CATALOG = [
         "tip": "Переносит управление видеопамятью и очередью кадров на саму видеокарту (полезно для RTX/RX серий и DLSS 3). Требуется перезагрузка.",
         "steps": [
             {"type": "reg", "hive": "HKLM", "path": r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "name": "HwSchMode", "valType": "dword", "on": 2, "off": 1},
-        ],
-    },
-    {
-        "id": "ultimate_power",
-        "category": "gaming",
-        "title": "Схема питания «Максимальная производительность»",
-        "risk": "safe",
-        "requiresAdmin": True,
-        "tip": "Активирует скрытый план электропитания Windows без агрессивного паркования ядер процессора (для ПК).",
-        "steps": [
-            {"type": "power", "guid_high": "e9a42b02-d5df-448d-aa00-03f14749eb61", "guid_balanced": "381b4222-f694-41f0-9685-ff5bb260df2e"},
         ],
     },
     {
@@ -128,6 +208,61 @@ TWEAKS_CATALOG = [
             {"type": "reg", "hive": "HKLM", "path": r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "name": "PowerThrottlingOff", "valType": "dword", "on": 1, "off": 0},
         ],
     },
+    # === АНТИ-ИИ («НЕЙРОСЛОП» WINDOWS AI) ===
+    {
+        "id": "disable_copilot",
+        "category": "ai",
+        "title": "Вырезать Microsoft Copilot из Windows",
+        "risk": "safe",
+        "requiresAdmin": True,
+        "tip": "Полностью блокирует политиками встроенный Copilot, скрывает его кнопку с панели задач и не даёт ему висеть в фоне.",
+        "steps": [
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot", "name": "TurnOffWindowsCopilot", "valType": "dword", "on": 1, "off": None},
+            {"type": "reg", "hive": "HKCU", "path": r"Software\Policies\Microsoft\Windows\WindowsCopilot", "name": "TurnOffWindowsCopilot", "valType": "dword", "on": 1, "off": None},
+            {"type": "reg", "hive": "HKCU", "path": r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "name": "ShowCopilotButton", "valType": "dword", "on": 0, "off": 1},
+        ],
+    },
+    {
+        "id": "disable_windows_recall",
+        "category": "ai",
+        "title": "Запретить Windows Recall (слежка скриншотами)",
+        "risk": "safe",
+        "requiresAdmin": True,
+        "tip": "Отключает анализ экрана ИИ и фоновое сохранение снимков (Snapshots / Recall), чтобы Windows не нагружала SSD и ОЗУ.",
+        "steps": [
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Policies\Microsoft\Windows\WindowsAI", "name": "DisableAIDataAnalysis", "valType": "dword", "on": 1, "off": None},
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Policies\Microsoft\Windows\WindowsAI", "name": "TurnOffSavingSnapshots", "valType": "dword", "on": 1, "off": None},
+            {"type": "reg", "hive": "HKCU", "path": r"Software\Policies\Microsoft\Windows\WindowsAI", "name": "DisableAIDataAnalysis", "valType": "dword", "on": 1, "off": None},
+            {"type": "reg", "hive": "HKCU", "path": r"Software\Policies\Microsoft\Windows\WindowsAI", "name": "TurnOffSavingSnapshots", "valType": "dword", "on": 1, "off": None},
+        ],
+    },
+    {
+        "id": "disable_edge_ai",
+        "category": "ai",
+        "title": "Убрать ИИ-панель и Copilot из Microsoft Edge",
+        "risk": "safe",
+        "requiresAdmin": True,
+        "tip": "Выключает боковую панель Copilot, контекст страниц и встроенные рекомендации в Edge (политики применяются к WebView и браузеру).",
+        "steps": [
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Policies\Microsoft\Edge", "name": "HubsSidebarEnabled", "valType": "dword", "on": 0, "off": None},
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Policies\Microsoft\Edge", "name": "CopilotPageContext", "valType": "dword", "on": 0, "off": None},
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Policies\Microsoft\Edge", "name": "ShowRecommendationsEnabled", "valType": "dword", "on": 0, "off": None},
+        ],
+    },
+    {
+        "id": "disable_win11_app_ai",
+        "category": "ai",
+        "title": "Отключить ИИ-кнопки в Paint и Блокноте",
+        "risk": "safe",
+        "requiresAdmin": True,
+        "tip": "Убирает встроенный нейросетевой «нейрослоп» из стандартных программ Windows 11 (Paint Cocreator, генерация картинок и ИИ-редактор Блокнота).",
+        "steps": [
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Policies\Microsoft\Paint", "name": "DisableCocreator", "valType": "dword", "on": 1, "off": None},
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Policies\Microsoft\Paint", "name": "DisableImageCreator", "valType": "dword", "on": 1, "off": None},
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Policies\Microsoft\Paint", "name": "DisableGenerativeFill", "valType": "dword", "on": 1, "off": None},
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Policies\WindowsNotepad", "name": "DisableAIFeatures", "valType": "dword", "on": 1, "off": None},
+        ],
+    },
     # === СЕТЬ И ПИНГ ===
     {
         "id": "cs2_udp_qos",
@@ -135,7 +270,7 @@ TWEAKS_CATALOG = [
         "title": "Приоритет игровых UDP-пакетов (QoS DSCP 46)",
         "risk": "safe",
         "requiresAdmin": True,
-        "tip": "Ставит высший приоритет (DSCP 46 / WMM) UDP-трафику CS2, Valorant, Dota 2, Apex, PUBG, Deadlock и Discord поверх браузера и загрузок. Устанавливает также Do not use NLA = 1.",
+        "tip": "Ставит высший приоритет (DSCP 46 / WMM) UDP-трафику CS2, Valorant, Dota 2, Apex, PUBG, Deadlock и Discord поверх браузера и загрузок.",
         "steps": [
             {"type": "reg", "hive": "HKLM", "path": r"SYSTEM\CurrentControlSet\Services\Tcpip\QoS", "name": "Do not use NLA", "valType": "sz", "on": "1", "off": None},
             {"type": "qos_gaming", "apps": ["cs2.exe", "valorant-win64-shipping.exe", "dota2.exe", "r5apex.exe", "tslgame.exe", "deadlock.exe", "discord.exe"]},
@@ -169,7 +304,7 @@ TWEAKS_CATALOG = [
         "title": "Отключить склейку пакетов RSC на адаптере",
         "risk": "moderate",
         "requiresAdmin": True,
-        "tip": "Убирает программную склейку входящих пакетов (Receive Segment Coalescing) на активном Wi-Fi/LAN адаптере — снижает микро-скачки джиттера в шутерах.",
+        "tip": "Убирает программную склейку входящих пакетов (Receive Segment Coalescing) на активном Wi-Fi/LAN адаптере — снижает микро-скачки джиттера.",
         "steps": [
             {"type": "nic_rsc"},
         ],
@@ -180,7 +315,7 @@ TWEAKS_CATALOG = [
         "title": "Отключить сетевой троттлинг Windows",
         "risk": "safe",
         "requiresAdmin": True,
-        "tip": "Убирает системное ограничение скорости обработки сетевых пакетов (NetworkThrottlingIndex = FFFFFFFF) для более стабильного пинга в онлайн-шутерах.",
+        "tip": "Убирает системное ограничение скорости обработки сетевых пакетов (NetworkThrottlingIndex = FFFFFFFF) для более стабильного пинга в играх.",
         "steps": [
             {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "name": "NetworkThrottlingIndex", "valType": "dword", "on": 0xFFFFFFFF, "off": 10},
         ],
@@ -191,12 +326,12 @@ TWEAKS_CATALOG = [
         "title": "Выключить TCP Heuristics и ECN (без потери скорости)",
         "risk": "safe",
         "requiresAdmin": True,
-        "tip": "Фиксирует RSS, отключает эвристику окна TCP и ECN-маркировку, из-за которой некоторые провайдерские роутеры роняют или тормозят пакеты (Autotuning остаётся normal).",
+        "tip": "Фиксирует RSS, отключает эвристику окна TCP и ECN-маркировку, из-за которой некоторые провайдерские роутеры тормозят пакеты.",
         "steps": [
             {"type": "netsh_tcp"},
         ],
     },
-    # === ПРИВАТНОСТЬ И ТЕЛЕМЕТРИЯ (из winutil) ===
+    # === ПРИВАТНОСТЬ И ТЕЛЕМЕТРИЯ ===
     {
         "id": "disable_telemetry",
         "category": "privacy",
@@ -246,7 +381,7 @@ TWEAKS_CATALOG = [
             {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Policies\Microsoft\Windows\System", "name": "UploadUserActivities", "valType": "dword", "on": 0, "off": 1},
         ],
     },
-    # === ИНТЕРФЕЙС WINDOWS 11 (из winutil / optimizerDuck) ===
+    # === ИНТЕРФЕЙС WINDOWS 11 ===
     {
         "id": "classic_context_menu",
         "category": "ui",
@@ -370,8 +505,11 @@ class TweaksEngine:
     def __init__(self, data_dir: str):
         self._backup_path = os.path.join(data_dir, "tweaks-backup.json")
         self._backups = self._load_backups()
-        self._net_flags_cache = {"rscDisabled": False, "tcpTuned": False}
+        self._net_flags_cache = {"rscDisabled": False, "tcpTuned": False, "qosOk": False}
         self._net_flags_ts = 0.0
+        self._power_param_cache = {}
+        self._power_param_ts = 0.0
+        self._is_s0_cached = None
 
     @staticmethod
     def _run_ps(script: str, timeout: int = 10):
@@ -379,19 +517,97 @@ class TweaksEngine:
         res = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", full],
             capture_output=True,
-            encoding="utf-8",
-            errors="ignore",
             creationflags=subprocess.CREATE_NO_WINDOW,
             timeout=timeout,
         )
-        out = (res.stdout or "").strip()
-        err = (res.stderr or "").strip()
+        out = _decode_out(res.stdout).strip()
+        err = _decode_out(res.stderr).strip()
         if res.returncode != 0:
             low = (err + " " + out).lower()
             if any(w in low for w in ("access", "permission", "denied", "privilege", "отказано", "администратор", "administrator")):
                 raise PermissionError(err or out or "Требуются права администратора")
             raise RuntimeError(err or out or f"PowerShell error ({res.returncode})")
         return out
+
+    def _is_s0_standby(self) -> bool:
+        if self._is_s0_cached is not None:
+            return self._is_s0_cached
+        try:
+            r = subprocess.run(["powercfg", "/a"], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+            txt = _decode_out(r.stdout).lower()
+            # В русской Windows S0 описан как «(Простой S0», в английской «Standby (S0 Low Power Idle)»
+            s0 = ("s0" in txt) and ("недоступ" not in txt.split("s0")[0].splitlines()[-1] if "s0" in txt else False)
+            if not s0:
+                plans = subprocess.run(["powercfg", "/list"], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+                ptxt = _decode_out(plans.stdout).lower()
+                s0 = GUID_BALANCED in ptxt and GUID_HIGH_PERF not in ptxt and GUID_ULTIMATE not in ptxt
+            self._is_s0_cached = bool(s0)
+        except Exception:
+            self._is_s0_cached = False
+        return self._is_s0_cached
+
+    @staticmethod
+    def _get_overlay_uuid() -> str:
+        if not _POWRPROF:
+            return GUID_OVERLAY_ZERO
+        try:
+            g = _GUID()
+            if _POWRPROF.PowerGetActualOverlayScheme(ctypes.byref(g)) == 0:
+                return str(uuid.UUID(bytes_le=bytes(g))).lower()
+        except Exception:
+            pass
+        return GUID_OVERLAY_ZERO
+
+    @staticmethod
+    def _set_overlay_uuid(u_str: str) -> bool:
+        if not _POWRPROF:
+            return False
+        try:
+            g = _to_win_guid(u_str)
+            return _POWRPROF.PowerSetActiveOverlayScheme(ctypes.byref(g)) == 0
+        except Exception:
+            return False
+
+    @staticmethod
+    def _read_power_param(sub_guid: str, setting_guid: str) -> tuple:
+        """Возвращает (ac_val, dc_val) для параметра текущей схемы питания через powercfg /q."""
+        try:
+            r = subprocess.run(
+                ["powercfg", "/q", "SCHEME_CURRENT", sub_guid, setting_guid],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=4,
+            )
+            txt = _decode_out(r.stdout)
+            vals = re.findall(r":\s*0x([0-9a-fA-F]+)\s*$", txt, re.M)
+            if len(vals) >= 2:
+                return int(vals[-2], 16), int(vals[-1], 16)
+            if len(vals) == 1:
+                return int(vals[0], 16), None
+        except Exception:
+            pass
+        return None, None
+
+    @staticmethod
+    def _apply_power_param(sub_guid: str, setting_guid: str, ac_val: int, dc_val: int = None):
+        cmds = [["powercfg", "/setacvalueindex", "SCHEME_CURRENT", sub_guid, setting_guid, str(int(ac_val))]]
+        if dc_val is not None:
+            cmds.append(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", sub_guid, setting_guid, str(int(dc_val))])
+        cmds.append(["powercfg", "/setactive", "SCHEME_CURRENT"])
+        for c in cmds:
+            r = subprocess.run(c, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+            if r.returncode != 0:
+                err = (_decode_out(r.stderr) + " " + _decode_out(r.stdout)).lower()
+                if any(w in err for w in ("access", "permission", "отказано", "администратор", "0x5")):
+                    raise PermissionError("Нужны права администратора для изменения параметра питания")
+
+    @staticmethod
+    def _apply_mouse_spi(raw_on: bool, thresh1: int = 6, thresh2: int = 10, speed: int = 1):
+        try:
+            arr = (ctypes.c_int * 3)(0, 0, 0) if raw_on else (ctypes.c_int * 3)(int(thresh1), int(thresh2), int(speed))
+            ctypes.windll.user32.SystemParametersInfoW(0x0004, 0, arr, 3)  # SPI_SETMOUSE + SPIF_SENDCHANGE
+        except Exception:
+            pass
 
     def _list_active_tcp_guids(self) -> list:
         guids = []
@@ -453,6 +669,7 @@ class TweaksEngine:
             return
         rsc_disabled = False
         tcp_tuned = False
+        qos_ok = False
         try:
             out = self._run_ps(
                 "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1 InterfaceIndex; "
@@ -465,18 +682,45 @@ class TweaksEngine:
         except Exception:
             pass
         try:
-            h_res = subprocess.run(["netsh", "int", "tcp", "show", "heuristics"], capture_output=True, encoding="utf-8", errors="ignore", creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
-            g_res = subprocess.run(["netsh", "int", "tcp", "show", "global"], capture_output=True, encoding="utf-8", errors="ignore", creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
-            h_txt = (h_res.stdout or "").lower()
-            g_txt = (g_res.stdout or "").lower()
-            h_off = "window scaling heuristics" in h_txt and ("disabled" in h_txt.split("window scaling heuristics")[1].splitlines()[0])
-            ecn_off = "ecn capability" in g_txt and ("disabled" in g_txt.split("ecn capability")[1].splitlines()[0])
-            rss_on = "receive-side scaling state" in g_txt and ("enabled" in g_txt.split("receive-side scaling state")[1].splitlines()[0])
+            h_res = subprocess.run(["netsh", "int", "tcp", "show", "heuristics"], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+            g_res = subprocess.run(["netsh", "int", "tcp", "show", "global"], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+            h_txt = _decode_out(h_res.stdout).lower()
+            g_txt = _decode_out(g_res.stdout).lower()
+            m_heur = re.search(r"window scaling heuristics\s*:\s*([^\r\n]+)", h_txt)
+            m_heur_ru = re.search(r"эвристика масштабирования окон\s*:\s*([^\r\n]+)", h_txt)
+            heur_val = ((m_heur or m_heur_ru).group(1) if (m_heur or m_heur_ru) else "").strip()
+
+            m_ecn = re.search(r"ecn capability\s*:\s*([^\r\n]+)", g_txt)
+            m_ecn_ru = re.search(r"(?:возможность|мощность)\s+ecn\s*:\s*([^\r\n]+)", g_txt)
+            ecn_val = ((m_ecn or m_ecn_ru).group(1) if (m_ecn or m_ecn_ru) else "").strip()
+
+            m_rss = re.search(r"receive-side scaling state\s*:\s*([^\r\n]+)", g_txt)
+            m_rss_ru = re.search(r"состояние масштабирования на стороне при[её]ма\s*:\s*([^\r\n]+)", g_txt)
+            rss_val = ((m_rss or m_rss_ru).group(1) if (m_rss or m_rss_ru) else "").strip()
+
+            h_off = ("disabled" in heur_val) or ("отключ" in heur_val)
+            ecn_off = ("disabled" in ecn_val) or ("отключ" in ecn_val)
+            rss_on = ("enabled" in rss_val) or ("включ" in rss_val)
             tcp_tuned = bool(h_off and ecn_off and rss_on)
         except Exception:
             pass
-        self._net_flags_cache = {"rscDisabled": rsc_disabled, "tcpTuned": tcp_tuned}
+        try:
+            ex_q, _, _ = self._read_reg("HKLM", rf"{self.QOS_POLICY_PATH}\SystemHub-UDP-cs2.exe", "DSCP Value")
+            qos_ok = ex_q
+        except Exception:
+            pass
+        self._net_flags_cache = {"rscDisabled": rsc_disabled, "tcpTuned": tcp_tuned, "qosOk": qos_ok}
         self._net_flags_ts = now
+
+    def _refresh_power_params_cache(self, force: bool = False):
+        now = time.monotonic()
+        if not force and (now - self._power_param_ts) < 25.0:
+            return
+        self._power_param_cache = {
+            f"{GUID_SUB_USB}:{GUID_USB_SUSPEND}": self._read_power_param(GUID_SUB_USB, GUID_USB_SUSPEND),
+            f"{GUID_SUB_PROC}:{GUID_PROC_MIN}": self._read_power_param(GUID_SUB_PROC, GUID_PROC_MIN),
+        }
+        self._power_param_ts = now
 
     def _load_backups(self) -> dict:
         if os.path.exists(self._backup_path):
@@ -512,14 +756,13 @@ class TweaksEngine:
     def _write_reg(hive_name: str, path: str, name: str, val_type: str, value):
         root = HIVES.get(hive_name)
         if value is None:
-            # Удаляем ключ или значение, если так задано для отката
             if name == "":
                 try:
                     winreg.DeleteKey(root, path)
                     parent = path.rsplit("\\", 1)[0]
-                    if parent.endswith("InprocServer32") is False and "{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}" in path:
+                    if not parent.endswith("InprocServer32") and "{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}" in path:
                         try:
-                            winreg.DeleteKey(root, path.rsplit("\\", 1)[0])
+                            winreg.DeleteKey(root, parent)
                         except Exception:
                             pass
                 except FileNotFoundError:
@@ -538,7 +781,6 @@ class TweaksEngine:
 
     @staticmethod
     def _read_service_start(svc_name: str) -> str:
-        # Start in HKLM\SYSTEM\CurrentControlSet\Services\<svc>: 2=auto, 3=demand, 4=disabled
         try:
             with winreg.OpenKey(
                 winreg.HKEY_LOCAL_MACHINE,
@@ -557,13 +799,11 @@ class TweaksEngine:
         res = subprocess.run(
             ["sc", "config", svc_name, "start=", sc_mode],
             capture_output=True,
-            encoding="cp866",
-            errors="ignore",
             creationflags=subprocess.CREATE_NO_WINDOW,
             timeout=6,
         )
         if res.returncode != 0:
-            raise PermissionError(res.stderr or res.stdout or "sc failed")
+            raise PermissionError(_decode_out(res.stderr) or _decode_out(res.stdout) or "sc failed")
         if sc_mode == "disabled":
             subprocess.run(["sc", "stop", svc_name], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=6)
         elif sc_mode == "auto":
@@ -572,15 +812,9 @@ class TweaksEngine:
     @staticmethod
     def _get_active_power_guid() -> str:
         try:
-            res = subprocess.run(
-                ["powercfg", "/getactivescheme"],
-                capture_output=True,
-                encoding="cp866",
-                errors="ignore",
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                timeout=4,
-            )
-            return (res.stdout or "").lower()
+            res = subprocess.run(["powercfg", "/getactivescheme"], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+            m = re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", _decode_out(res.stdout))
+            return m.group(1).lower() if m else ""
         except Exception:
             return ""
 
@@ -604,7 +838,13 @@ class TweaksEngine:
         if s0["type"] == "service":
             return self._read_service_start(s0["name"]) == s0["on"]
         if s0["type"] == "power":
-            return s0["guid_high"] in self._get_active_power_guid()
+            active = self._get_active_power_guid()
+            overlay = self._get_overlay_uuid()
+            return (GUID_ULTIMATE in active) or (GUID_HIGH_PERF in active) or (overlay == GUID_OVERLAY_BEST_PERF)
+        if s0["type"] == "power_param":
+            self._refresh_power_params_cache()
+            ac, _ = self._power_param_cache.get(f"{s0['sub']}:{s0['setting']}", (None, None))
+            return ac is not None and int(ac) == int(s0["on"])
         if s0["type"] == "nic_nagle":
             guids = self._list_active_tcp_guids()
             if not guids:
@@ -637,10 +877,22 @@ class TweaksEngine:
         if t == "reg":
             ex, val, _ = self._read_reg(st["hive"], st["path"], st["name"])
             return {"type": "reg", "hive": st["hive"], "path": st["path"], "name": st["name"], "valType": st["valType"], "existed": ex, "value": val}
+        if t == "mouse_spi":
+            _, s, _ = self._read_reg("HKCU", r"Control Panel\Mouse", "MouseSpeed")
+            _, t1, _ = self._read_reg("HKCU", r"Control Panel\Mouse", "MouseThreshold1")
+            _, t2, _ = self._read_reg("HKCU", r"Control Panel\Mouse", "MouseThreshold2")
+            return {"type": "mouse_spi", "speed": int(s or 1), "t1": int(t1 or 6), "t2": int(t2 or 10)}
         if t == "service":
             return {"type": "service", "name": st["name"], "mode": self._read_service_start(st["name"])}
         if t == "power":
-            return {"type": "power", "guid": st["guid_balanced"]}
+            return {
+                "type": "power",
+                "guid": self._get_active_power_guid() or GUID_BALANCED,
+                "overlay": self._get_overlay_uuid(),
+            }
+        if t == "power_param":
+            ac, dc = self._read_power_param(st["sub"], st["setting"])
+            return {"type": "power_param", "sub": st["sub"], "setting": st["setting"], "ac": ac if ac is not None else st["off"], "dc": dc}
         if t == "nic_nagle":
             ifaces = []
             for g in self._list_active_tcp_guids():
@@ -669,14 +921,31 @@ class TweaksEngine:
         if t == "reg":
             val = st["on"] if enable else st["off"]
             self._write_reg(st["hive"], st["path"], st["name"], st["valType"], val)
+        elif t == "mouse_spi":
+            self._apply_mouse_spi(enable)
         elif t == "service":
             self._set_service_start(st["name"], st["on"] if enable else st["off"])
         elif t == "power":
             if enable:
-                subprocess.run(["powercfg", "-duplicatescheme", st["guid_high"]], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
-                subprocess.run(["powercfg", "/setactive", st["guid_high"]], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+                # 1. Пробуем классическую схему (на ПК с S3)
+                if not self._is_s0_standby():
+                    for target in (GUID_ULTIMATE, GUID_HIGH_PERF):
+                        subprocess.run(["powercfg", "-duplicatescheme", target], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+                        subprocess.run(["powercfg", "/setactive", target], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+                        act = self._get_active_power_guid()
+                        if target in act:
+                            return
+                # 2. Modern Standby S0 (как на новых ПК/ноутбуках Windows 11): штатный Overlay
+                if not self._set_overlay_uuid(GUID_OVERLAY_BEST_PERF):
+                    raise RuntimeError("Не удалось переключить схему или Overlay питания Windows")
             else:
-                subprocess.run(["powercfg", "/setactive", st["guid_balanced"]], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+                self._set_overlay_uuid(GUID_OVERLAY_ZERO)
+                if not self._is_s0_standby():
+                    subprocess.run(["powercfg", "/setactive", GUID_BALANCED], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+        elif t == "power_param":
+            val = st["on"] if enable else st["off"]
+            self._apply_power_param(st["sub"], st["setting"], val, val if st.get("dc") else None)
+            self._refresh_power_params_cache(force=True)
         elif t == "nic_nagle":
             for g in self._list_active_tcp_guids():
                 path = rf"{self.TCP_IFACES_PATH}\{g}"
@@ -694,6 +963,7 @@ class TweaksEngine:
             else:
                 ps = "Remove-NetQosPolicy -Name 'SystemHub-UDP-*' -Confirm:$false -ErrorAction SilentlyContinue"
             self._run_ps(ps, timeout=12)
+            self._refresh_net_flags_cache(force=True)
         elif t == "nic_power":
             for s in self._find_active_nic_subkeys():
                 self._write_reg("HKLM", s["subkey"], "PnPCapabilities", "dword", 24 if enable else 0)
@@ -734,21 +1004,28 @@ class TweaksEngine:
                     ["netsh", "int", "tcp", "set", "heuristics", "enabled"],
                 ]
             for c in cmds:
-                r = subprocess.run(c, capture_output=True, encoding="utf-8", errors="ignore", creationflags=subprocess.CREATE_NO_WINDOW, timeout=6)
+                r = subprocess.run(c, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=6)
                 if r.returncode != 0:
-                    err = (r.stderr or r.stdout or "").lower()
+                    err = (_decode_out(r.stderr) + " " + _decode_out(r.stdout)).lower()
                     if "elevation" in err or "access" in err or "администратор" in err or "отказано" in err:
-                        raise PermissionError(r.stderr or r.stdout or "Требуются права администратора")
+                        raise PermissionError(_decode_out(r.stderr) or _decode_out(r.stdout) or "Требуются права администратора")
             self._refresh_net_flags_cache(force=True)
 
     def _revert_step(self, b: dict):
         t = b["type"]
         if t == "reg":
             self._write_reg(b["hive"], b["path"], b["name"], b["valType"], b["value"] if b["existed"] else None)
+        elif t == "mouse_spi":
+            self._apply_mouse_spi(False, b.get("t1", 6), b.get("t2", 10), b.get("speed", 1))
         elif t == "service":
             self._set_service_start(b["name"], b["mode"])
         elif t == "power":
-            subprocess.run(["powercfg", "/setactive", b["guid"]], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+            self._set_overlay_uuid(b.get("overlay") or GUID_OVERLAY_ZERO)
+            if b.get("guid"):
+                subprocess.run(["powercfg", "/setactive", b["guid"]], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+        elif t == "power_param":
+            self._apply_power_param(b["sub"], b["setting"], b["ac"], b.get("dc"))
+            self._refresh_power_params_cache(force=True)
         elif t == "nic_nagle":
             for inf in b.get("ifaces", []):
                 path = rf"{self.TCP_IFACES_PATH}\{inf['guid']}"
@@ -824,23 +1101,27 @@ class TweaksEngine:
     @staticmethod
     def create_restore_point() -> dict:
         ps = (
-            'Enable-ComputerRestore -Drive "$env:SystemDrive"; '
+            '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; '
+            'Enable-ComputerRestore -Drive "$env:SystemDrive\\"; '
             'Checkpoint-Computer -Description "SystemHub Backup" -RestorePointType "MODIFY_SETTINGS"'
         )
         try:
             res = subprocess.run(
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
                 capture_output=True,
-                encoding="utf-8",
-                errors="ignore",
                 creationflags=subprocess.CREATE_NO_WINDOW,
                 timeout=35,
             )
-            if res.returncode == 0:
+            out = _decode_out(res.stdout).strip()
+            err = _decode_out(res.stderr).strip()
+            combined = (err + " " + out).strip()
+            if res.returncode == 0 and "1440" not in combined and "already been created" not in combined.lower() and "уже создана" not in combined.lower():
                 return {"ok": True}
-            err = (res.stderr or res.stdout or "").strip()
-            if "Access" in err or "privilege" in err.lower() or "администратор" in err.lower():
+            low = combined.lower()
+            if "1440" in low or "already been created" in low or "frequency" in low or "24" in low or "уже создана" in low:
+                return {"ok": False, "error": "Точка восстановления уже создавалась за последние 24 часа (лимит Windows)"}
+            if "access" in low or "privilege" in low or "отказано" in low or "администратор" in low or "elevation" in low:
                 return {"ok": False, "needsAdmin": True, "error": "Для создания точки восстановления нужны права администратора"}
-            return {"ok": False, "error": err or "Не удалось создать точку восстановления"}
+            return {"ok": False, "error": combined[:180] or "Не удалось создать точку восстановления"}
         except Exception as e:
             return {"ok": False, "error": str(e)}

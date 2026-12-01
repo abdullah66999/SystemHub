@@ -89,6 +89,36 @@ def _enable_privilege(priv_name: str):
         return False
 
 
+class _PERFORMANCE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_ulong),
+        ("CommitTotal", ctypes.c_size_t),
+        ("CommitLimit", ctypes.c_size_t),
+        ("CommitPeak", ctypes.c_size_t),
+        ("PhysicalTotal", ctypes.c_size_t),
+        ("PhysicalAvailable", ctypes.c_size_t),
+        ("SystemCache", ctypes.c_size_t),
+        ("KernelTotal", ctypes.c_size_t),
+        ("KernelPaged", ctypes.c_size_t),
+        ("KernelNonpaged", ctypes.c_size_t),
+        ("PageSize", ctypes.c_size_t),
+        ("HandleCount", ctypes.c_ulong),
+        ("ProcessCount", ctypes.c_ulong),
+        ("ThreadCount", ctypes.c_ulong),
+    ]
+
+
+def _get_standby_cache_mb() -> int:
+    try:
+        pi = _PERFORMANCE_INFORMATION()
+        pi.cb = ctypes.sizeof(pi)
+        if ctypes.windll.psapi.GetPerformanceInfo(ctypes.byref(pi), pi.cb):
+            return max(0, round((pi.SystemCache * pi.PageSize) / (1024 * 1024)))
+    except Exception:
+        pass
+    return 0
+
+
 class SystemMonitor:
     def __init__(self):
         self._last_net = psutil.net_io_counters()
@@ -154,6 +184,7 @@ class SystemMonitor:
             "ramUsedGb": round(mem.used / (1024 ** 3), 2),
             "ramTotalGb": round(mem.total / (1024 ** 3), 1),
             "ramAvailGb": round(mem.available / (1024 ** 3), 2),
+            "standbyRamMb": _get_standby_cache_mb(),
             "netDownMbps": max(0.0, rx_mbps),
             "netUpMbps": max(0.0, tx_mbps),
             "diskReadMbs": max(0.0, disk_read_mbs),
@@ -210,6 +241,7 @@ class SystemMonitor:
         if not low or low in PROTECTED_PROCESSES:
             return {"ok": False, "error": "Системный процесс защищён от выгрузки"}
         killed = 0
+        denied = 0
         freed_mb = 0.0
         for proc in psutil.process_iter(["name", "memory_info"]):
             try:
@@ -220,9 +252,31 @@ class SystemMonitor:
                         freed_mb += mi.rss / (1024 * 1024)
                     proc.terminate()
                     killed += 1
+            except psutil.AccessDenied:
+                denied += 1
             except Exception:
                 continue
-        return {"ok": killed > 0, "killed": killed, "freedMb": round(freed_mb, 1)}
+        if killed == 0 and denied > 0:
+            return {"ok": False, "needsAdmin": True, "error": "Нет прав для закрытия процесса — запустите SystemHub как Админ"}
+        if killed == 0:
+            return {"ok": False, "error": "Процесс уже закрыт"}
+        return {"ok": True, "killed": killed, "freedMb": round(freed_mb, 1)}
+
+    @staticmethod
+    def purge_standby_list() -> dict:
+        """Сбрасывает только кэшированную память Standby (ISLC-режим) без тормозов открытой игры."""
+        if not is_admin() or not _enable_privilege("SeProfileSingleProcessPrivilege"):
+            return {"ok": False, "needsAdmin": True, "freedMb": 0}
+        before_cache = _get_standby_cache_mb()
+        try:
+            ntdll = ctypes.windll.ntdll
+            c = ctypes.c_int(4)  # MemoryPurgeStandbyList
+            rc = ntdll.NtSetSystemInformation(80, ctypes.byref(c), ctypes.sizeof(c))
+            time.sleep(0.12)
+            after_cache = _get_standby_cache_mb()
+            return {"ok": rc == 0, "freedMb": max(0, before_cache - after_cache), "standbyRamMb": after_cache}
+        except Exception as e:
+            return {"ok": False, "error": str(e), "freedMb": 0}
 
     @staticmethod
     def clean_ram() -> dict:

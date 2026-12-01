@@ -2,16 +2,19 @@
 """
 Игровой модуль SystemHub:
   - Управление высоким разрешением таймера Windows (0.5 мс через NtSetTimerResolution)
-  - Авто-буст при запуске игр (приоритет процесса + таймер 0.5 мс + очистка ОЗУ)
-  - Быстрый замер пинга и джиттера до игровых серверов (EU / СНГ)
-  - Сброс DNS и кэша шейдеров DirectX (без удаления конфигов игр)
+  - Авто-буст при запуске игр (приоритет High + таймер 0.5 мс + очистка ОЗУ)
+  - ISLC-режим: тихий автосброс кэшированной памяти (Standby RAM) при нехватке свободной памяти в игре
+  - Game Focus: мягкое понижение приоритета тяжёлого фона (браузеры/торренты/лаунчеры) на время катки с откатом после выхода
+  - Детектор «воров FPS» и оверлеев + сравнение «Было / Стало»
 """
 
 from network_engine import ping_all_servers
 import ctypes
+import json
 import os
 import shutil
 import subprocess
+import time
 import psutil
 
 WATCHED_GAMES = {
@@ -35,13 +38,38 @@ WATCHED_GAMES = {
     "cyberpunk2077.exe": "Cyberpunk 2077",
 }
 
+BG_THROTTLE_NAMES = {
+    "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "yandex.exe", "brave.exe",
+    "qbittorrent.exe", "utorrent.exe", "bittorrent.exe",
+    "epicgameslauncher.exe", "battle.net.exe", "onedrive.exe", "yandexdisk.exe", "steamwebhelper.exe",
+}
+
+FPS_THIEF_RULES = {
+    "qbittorrent.exe": ("Торрент-клиент", "Забивает интернет-канал и диск в фоне — сильно повышает пинг и статтеры."),
+    "utorrent.exe": ("Торрент-клиент", "Сильная нагрузка на диск и сеть во время матча."),
+    "overwolf.exe": ("Оверлей Overwolf", "Известен просадками 1% Low FPS в CS2 и шутерах."),
+    "wallpaper32.exe": ("Анимированные обои", "Загружает видеокарту и VRAM в фоне, если не включена авто-пауза."),
+    "wallpaper64.exe": ("Анимированные обои", "Загружает видеокарту и VRAM в фоне."),
+    "obs64.exe": ("OBS Studio", "Кодирование видео или перехват экрана отбирает до 5-15% GPU/CPU."),
+    "chrome.exe": ("Браузер Chrome", "Держит открытые вкладки в ОЗУ и может отбирать ядра CPU."),
+    "msedge.exe": ("Браузер Edge", "Фоновые вкладки и WebView2 занимают ОЗУ."),
+    "yandex.exe": ("Яндекс Браузер", "Тяжёлый процесс в фоне, особенно при открытом видео."),
+    "steamwebhelper.exe": ("Браузер Steam", "Многопроцессный интерфейс Steam, потребляет сотни МБ ОЗУ."),
+    "epicgameslauncher.exe": ("Epic Games Launcher", "Часто качает фоновые патчи или рендерит окно на GPU."),
+    "onedrive.exe": ("Облако OneDrive", "Может внезапно начать синхронизацию файлов и забить диск/сеть."),
+    "gamebar.exe": ("Xbox Game Bar", "Оверлей записи Microsoft, добавляет инпут-лаг в играх."),
+}
+
 
 class GamingEngine:
-    def __init__(self):
+    def __init__(self, data_dir: str = "."):
         self._ntdll = getattr(ctypes, "windll", None) and ctypes.windll.ntdll
         self._timer_locked = False
         self._last_game_name = None
         self._boosted_pids = set()
+        self._lowered_pids = {}  # pid -> original nice
+        self._last_standby_purge = 0.0
+        self._baseline_path = os.path.join(data_dir, "benchmark-baseline.json")
 
     def get_timer_status(self) -> dict:
         if not self._ntdll:
@@ -65,7 +93,6 @@ class GamingEngine:
             return {"ok": False}
         cur = ctypes.c_ulong()
         try:
-            # 5000 (в единицах по 100 нс) = ровно 0.50 мс
             res = self._ntdll.NtSetTimerResolution(ctypes.c_ulong(5000), ctypes.c_bool(bool(enable)), ctypes.byref(cur))
             if res == 0:
                 self._timer_locked = bool(enable)
@@ -74,7 +101,44 @@ class GamingEngine:
             pass
         return {"ok": False}
 
-    def check_and_apply_auto_boost(self, auto_boost: bool, auto_clean_ram: bool, manual_timer: bool, clean_ram_fn):
+    def restore_background_priorities(self):
+        for pid, orig_nice in list(self._lowered_pids.items()):
+            try:
+                p = psutil.Process(pid)
+                p.nice(orig_nice)
+            except Exception:
+                pass
+        self._lowered_pids.clear()
+
+    def _apply_bg_focus(self):
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                low = (proc.info.get("name") or "").lower()
+                if low not in BG_THROTTLE_NAMES:
+                    continue
+                pid = proc.info["pid"]
+                if pid in self._lowered_pids:
+                    continue
+                p = psutil.Process(pid)
+                orig = p.nice()
+                if orig not in (psutil.IDLE_PRIORITY_CLASS, psutil.BELOW_NORMAL_PRIORITY_CLASS):
+                    self._lowered_pids[pid] = orig
+                    p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+            except Exception:
+                continue
+
+    def check_and_apply_auto_boost(
+        self,
+        auto_boost: bool,
+        auto_clean_ram: bool,
+        manual_timer: bool,
+        clean_ram_fn,
+        auto_standby_islc: bool = False,
+        standby_mb: int = 0,
+        avail_gb: float = 8.0,
+        purge_standby_fn=None,
+        game_focus_bg: bool = False,
+    ):
         found_game = None
         found_pids = []
         try:
@@ -89,9 +153,9 @@ class GamingEngine:
         just_started = bool(found_game and found_game != self._last_game_name)
         priority_applied = False
         freed_mb = None
+        standby_auto_freed = 0
 
         if found_game and auto_boost:
-            # Ставим высокий приоритет процессам игры (безопасно пропускаем защищённые античитом)
             for pid in found_pids:
                 try:
                     p = psutil.Process(pid)
@@ -109,8 +173,26 @@ class GamingEngine:
                     freed_mb = r.get("freedMb", 0)
                 except Exception:
                     pass
+            if game_focus_bg:
+                self._apply_bg_focus()
+            elif self._lowered_pids:
+                self.restore_background_priorities()
+
+            # ISLC-режим во время матча: если свободной мало (< 4.5 ГБ), а Standby > 2.2 ГБ
+            if (
+                auto_standby_islc
+                and purge_standby_fn
+                and standby_mb >= 2200
+                and avail_gb <= 4.5
+                and (time.monotonic() - self._last_standby_purge) > 90
+            ):
+                self._last_standby_purge = time.monotonic()
+                pr = purge_standby_fn()
+                standby_auto_freed = pr.get("freedMb", 0)
         else:
             self._boosted_pids.clear()
+            if self._lowered_pids:
+                self.restore_background_priorities()
             want_timer = bool(manual_timer)
             if self._timer_locked != want_timer:
                 self.set_timer_05ms(want_timer)
@@ -124,12 +206,68 @@ class GamingEngine:
             "justStopped": bool(prev and not found_game and auto_boost),
             "prevGame": prev,
             "priorityApplied": priority_applied,
+            "bgThrottledCount": len(self._lowered_pids),
             "freedMb": freed_mb,
+            "standbyAutoFreedMb": standby_auto_freed,
             **timer_info,
         }
 
-    def ping_servers(self) -> list:
-        return ping_all_servers()
+    @staticmethod
+    def detect_fps_thieves() -> list:
+        """Находит запущенные фоновые оверлеи, браузеры и торренты, способные красть FPS или стабильность пинга."""
+        found = {}
+        for proc in psutil.process_iter(["name", "memory_info"]):
+            try:
+                name = proc.info.get("name") or ""
+                low = name.lower()
+                if low not in FPS_THIEF_RULES:
+                    continue
+                mi = proc.info.get("memory_info")
+                mb = (mi.rss / (1024 * 1024)) if mi else 0.0
+                title, reason = FPS_THIEF_RULES[low]
+                rec = found.setdefault(low, {
+                    "name": name,
+                    "title": title,
+                    "reason": reason,
+                    "ramMb": 0.0,
+                    "count": 0,
+                })
+                rec["ramMb"] += mb
+                rec["count"] += 1
+            except Exception:
+                continue
+        items = list(found.values())
+        for it in items:
+            it["ramMb"] = round(it["ramMb"], 1)
+        items.sort(key=lambda x: x["ramMb"], reverse=True)
+        return items
+
+    def save_baseline(self, metrics: dict, timer_ms: float) -> dict:
+        snap = {
+            "ts": round(time.time() * 1000),
+            "ramAvailGb": metrics.get("ramAvailGb", 0),
+            "standbyRamMb": metrics.get("standbyRamMb", 0),
+            "processCount": metrics.get("processCount", 0),
+            "timerMs": timer_ms,
+        }
+        try:
+            with open(self._baseline_path, "w", encoding="utf-8") as f:
+                json.dump(snap, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        return snap
+
+    def load_baseline(self):
+        if os.path.exists(self._baseline_path):
+            try:
+                with open(self._baseline_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return None
+
+    def ping_servers(self, custom_servers: list = None) -> list:
+        return ping_all_servers(custom_servers)
 
     @staticmethod
     def clean_game_caches() -> dict:

@@ -2,15 +2,18 @@
 """
 Главный фоновый демон SystemHub:
   - NDJSON протокол stdin/stdout для Electron
-  - Живой мониторинг CPU / RAM / дисков / сети / процессов
-  - Очистка ОЗУ и временных файлов
-  - Управление автозагрузкой, твиками с откатом и встроенными приложениями
+  - Живой мониторинг CPU / RAM / Standby Cache / дисков / сети / процессов
+  - Очистка ОЗУ, Standby List (ISLC), геймерских кэшей и анализатор места на диске
+  - Игровой авто-буст, Game Focus и системные твики (включая Windows AI деблоат) с откатом
+  - Сетевой движок (радар 1с, DNS бенчмарк, CGNAT трассировка, Bufferbloat тест, свои IP)
+  - Встроенный ИИ-помощник Google Gemini через прямой доступ / Vercel-релей / прокси
 """
 
 import json
 import os
 import sys
 import threading
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 sys.stdin.reconfigure(encoding="utf-8")
@@ -27,6 +30,8 @@ from tweaks_engine import TweaksEngine
 from appx_manager import list_bloat_apps, remove_appx_packages
 from gaming_engine import GamingEngine
 from network_engine import NetworkEngine
+from disk_cleaner import scan_junk_categories, clean_junk_categories, analyze_disk_space
+from ai_engine import AiEngine
 
 DEFAULT_CONFIG = {
     "pollIntervalSec": 2,
@@ -34,8 +39,15 @@ DEFAULT_CONFIG = {
     "autoCleanThresholdPct": 80,
     "gameAutoBoost": False,
     "gameAutoCleanRam": True,
+    "autoStandbyIslc": True,
+    "gameFocusBg": False,
     "manualTimer05ms": False,
     "wifiAntiScanOnGame": True,
+    "customServers": [],
+    "geminiApiKey": "",
+    "geminiRelayUrl": "",
+    "geminiProxyUrl": "",
+    "geminiModel": "gemini-3.1-flash-lite-preview",
 }
 
 
@@ -51,8 +63,17 @@ class SystemHubDaemon:
         self.config = self._load_config()
         self.monitor = SystemMonitor()
         self.tweaks = TweaksEngine(DATA_DIR)
-        self.gaming = GamingEngine()
+        self.gaming = GamingEngine(DATA_DIR)
         self.network = NetworkEngine(DATA_DIR)
+        self.ai = AiEngine()
+
+        self._last_metrics = None
+        self._last_gaming = None
+        self._last_procs = []
+        self._last_net_procs = []
+        self._last_ping = []
+        self._last_traceroute = None
+        self._last_bufferbloat = None
 
     def _load_config(self) -> dict:
         cfg = dict(DEFAULT_CONFIG)
@@ -109,53 +130,64 @@ class SystemHubDaemon:
     def _emit_network_snapshot(self):
         info = self.network.get_network_overview()
         procs = self.network.get_network_processes(PROTECTED_PROCESSES, limit=14)
+        self._last_net_procs = procs
         self._send({"type": "network_info", "info": info, "procs": procs})
 
-    def _emit_metrics(self, include_lists: bool = False):
+    def _collect_state(self):
         metrics = self.monitor.get_metrics()
         gaming_state = self.gaming.check_and_apply_auto_boost(
             bool(self.config.get("gameAutoBoost")),
             bool(self.config.get("gameAutoCleanRam", True)),
             bool(self.config.get("manualTimer05ms")),
             self.monitor.clean_ram,
+            auto_standby_islc=bool(self.config.get("autoStandbyIslc", True)),
+            standby_mb=metrics.get("standbyRamMb", 0),
+            avail_gb=metrics.get("ramAvailGb", 8.0),
+            purge_standby_fn=self.monitor.purge_standby_list,
+            game_focus_bg=bool(self.config.get("gameFocusBg", False)),
         )
         self.network.sync_wifi_game_guard(
             gaming_state.get("activeGame"),
             bool(self.config.get("wifiAntiScanOnGame", True)) and bool(self.config.get("gameAutoBoost")),
         )
-        payload = {
+        procs = self.monitor.get_processes(limit=75)
+        net_procs = self.network.get_network_processes(PROTECTED_PROCESSES, limit=14)
+        thieves = self.gaming.detect_fps_thieves()
+        baseline = self.gaming.load_baseline()
+
+        self._last_metrics = metrics
+        self._last_gaming = gaming_state
+        self._last_procs = procs
+        self._last_net_procs = net_procs
+        return {
             "type": "metrics",
             "metrics": metrics,
             "gaming": gaming_state,
-            "processes": self.monitor.get_processes(limit=75),
-            "networkProcs": self.network.get_network_processes(PROTECTED_PROCESSES, limit=14),
+            "thieves": thieves,
+            "baseline": baseline,
+            "processes": procs,
+            "networkProcs": net_procs,
             "config": self.config,
         }
+
+    def _emit_metrics(self, include_lists: bool = False):
+        payload = self._collect_state()
         if include_lists:
-            payload["startup"] = list_startup_items()
-            payload["tweaks"] = self.tweaks.list_tweaks()
-            if self.network._last_overview is None:
-                threading.Thread(target=self._emit_network_snapshot, daemon=True).start()
-            else:
-                self._send({"type": "network_info", "info": self.network._last_overview, "procs": payload["networkProcs"]})
+            def _bg_lists():
+                self._send({"type": "startup_list", "items": list_startup_items()})
+                self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
+                self._emit_network_snapshot()
+            threading.Thread(target=_bg_lists, daemon=True).start()
         self._send(payload)
 
     def _poll_loop(self):
-        import time
         tick = 0
         while not self._stop.is_set():
             try:
-                metrics = self.monitor.get_metrics()
-                gaming_state = self.gaming.check_and_apply_auto_boost(
-                    bool(self.config.get("gameAutoBoost")),
-                    bool(self.config.get("gameAutoCleanRam", True)),
-                    bool(self.config.get("manualTimer05ms")),
-                    self.monitor.clean_ram,
-                )
-                self.network.sync_wifi_game_guard(
-                    gaming_state.get("activeGame"),
-                    bool(self.config.get("wifiAntiScanOnGame", True)) and bool(self.config.get("gameAutoBoost")),
-                )
+                payload = self._collect_state()
+                metrics = payload["metrics"]
+                gaming_state = payload["gaming"]
+
                 if gaming_state.get("justStarted"):
                     extra = f" · ОЗУ +{gaming_state['freedMb']} МБ" if gaming_state.get("freedMb") else ""
                     self._send({"type": "toast", "body": f"Игровой буст активен ({gaming_state['activeGame']}){extra}"})
@@ -170,19 +202,13 @@ class SystemHubDaemon:
                     if res.get("freedMb", 0) > 5:
                         self._send({"type": "toast", "body": f"Авто-очистка ОЗУ: освобождено {res['freedMb']} МБ"})
 
-                net_procs = self.network.get_network_processes(PROTECTED_PROCESSES, limit=14)
-                payload = {
-                    "type": "metrics",
-                    "metrics": metrics,
-                    "gaming": gaming_state,
-                    "processes": self.monitor.get_processes(limit=75),
-                    "networkProcs": net_procs,
-                    "config": self.config,
-                }
                 if tick == 0:
-                    payload["startup"] = list_startup_items()
-                    payload["tweaks"] = self.tweaks.list_tweaks()
-                    threading.Thread(target=self._emit_network_snapshot, daemon=True).start()
+                    def _init_lists():
+                        self._send({"type": "startup_list", "items": list_startup_items()})
+                        self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
+                        self._emit_network_snapshot()
+                    threading.Thread(target=_init_lists, daemon=True).start()
+
                 self._send(payload)
                 tick += 1
             except Exception:
@@ -192,69 +218,136 @@ class SystemHubDaemon:
             self._poll_trigger.wait(timeout=interval)
             self._poll_trigger.clear()
 
+    def _build_ai_snapshot(self) -> dict:
+        """Формирует обезличенный снимок состояния ПК для Gemini без секретов и личных файлов."""
+        tweak_summary = [
+            {"id": t["id"], "cat": t["category"], "title": t["title"], "enabled": t["enabled"]}
+            for t in self.tweaks.list_tweaks()
+        ]
+        return {
+            "metrics": self._last_metrics or {},
+            "gaming": self._last_gaming or {},
+            "networkOverview": self.network._last_overview or {},
+            "lastPingServers": self._last_ping,
+            "lastTraceroute": self._last_traceroute,
+            "lastBufferbloat": self._last_bufferbloat,
+            "topProcesses": [
+                {"name": p["name"], "ramMb": p["ramMb"], "cpuPct": p["cpuPercent"], "protected": p["protected"]}
+                for p in (self._last_procs or [])[:16]
+            ],
+            "networkProcesses": (self._last_net_procs or [])[:12],
+            "availableTweaks": tweak_summary,
+        }
+
     def _handle_command(self, cmd: dict):
         action = cmd.get("action")
 
         if action == "get_all":
-            self._emit_metrics(include_lists=True)
+            threading.Thread(target=lambda: self._emit_metrics(include_lists=True), daemon=True).start()
 
         elif action == "refresh_startup":
-            self._send({"type": "startup_list", "items": list_startup_items()})
+            def _bg():
+                self._send({"type": "startup_list", "items": list_startup_items()})
+                self._send({"type": "action_result", "action": action, "ok": True})
+            threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "toggle_startup":
-            res = toggle_startup_item(cmd.get("id"), bool(cmd.get("enabled")))
-            self._send({"type": "action_result", "action": action, **res})
-            self._send({"type": "startup_list", "items": list_startup_items()})
+            def _bg():
+                res = toggle_startup_item(cmd.get("id"), bool(cmd.get("enabled")))
+                self._send({"type": "action_result", "action": action, **res})
+                self._send({"type": "startup_list", "items": list_startup_items()})
+            threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "delete_startup":
-            res = delete_startup_item(cmd.get("id"))
-            self._send({"type": "action_result", "action": action, **res})
-            self._send({"type": "startup_list", "items": list_startup_items()})
+            def _bg():
+                res = delete_startup_item(cmd.get("id"))
+                self._send({"type": "action_result", "action": action, **res})
+                self._send({"type": "startup_list", "items": list_startup_items()})
+            threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "kill_process":
             res = self.monitor.kill_process_group(cmd.get("name"))
             if res.get("ok"):
                 self._send({"type": "toast", "body": f"Выгружено ({cmd.get('name')}): ~{res.get('freedMb', 0)} МБ"})
             else:
-                self._send({"type": "toast", "body": res.get("error", "Не удалось завершить процесс")})
+                self._send({"type": "action_result", "action": action, **res})
             self._poll_trigger.set()
 
         elif action == "clean_ram":
-            res = self.monitor.clean_ram()
-            self._send({"type": "toast", "body": f"Оперативная память очищена: освобождено {res.get('freedMb', 0)} МБ"})
-            self._send({"type": "action_result", "action": action, **res})
-            self._poll_trigger.set()
+            def _bg():
+                res = self.monitor.clean_ram()
+                extra = " + Standby кэш" if res.get("standbyPurged") else ""
+                self._send({"type": "toast", "body": f"Память очищена{extra}: освобождено {res.get('freedMb', 0)} МБ"})
+                self._send({"type": "action_result", "action": action, **res})
+                self._poll_trigger.set()
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "purge_standby":
+            def _bg():
+                res = self.monitor.purge_standby_list()
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": f"Standby кэш сброшен (ISLC): освобождено ~{res.get('freedMb', 0)} МБ"})
+                else:
+                    res.setdefault("error", "Для сброса Standby-кэша (ISLC) нужны права администратора")
+                self._send({"type": "action_result", "action": action, **res})
+                self._poll_trigger.set()
+            threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "clean_temp":
-            res = self.monitor.clean_temp_files()
-            self._send({"type": "toast", "body": f"Временные файлы очищены: {res.get('freedMb', 0)} МБ"})
-            self._send({"type": "action_result", "action": action, **res})
+            def _bg():
+                res = self.monitor.clean_temp_files()
+                self._send({"type": "toast", "body": f"Временные файлы очищены: {res.get('freedMb', 0)} МБ"})
+                self._send({"type": "action_result", "action": action, **res})
+                self._poll_trigger.set()
+            threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "game_boost":
-            ram_res = self.monitor.clean_ram()
-            temp_res = self.monitor.clean_temp_files()
-            for tid in ("game_mode", "disable_game_dvr", "disable_fse", "raw_mouse"):
-                self.tweaks.apply_tweak(tid, True)
-            self._send({
-                "type": "toast",
-                "body": f"Игровой буст: ОЗУ +{ram_res.get('freedMb', 0)} МБ, Temp +{temp_res.get('freedMb', 0)} МБ",
-            })
-            self._emit_metrics(include_lists=True)
+            def _bg():
+                ram_res = self.monitor.clean_ram()
+                temp_res = self.monitor.clean_temp_files()
+                for tid in ("game_mode", "disable_game_dvr", "disable_fse", "raw_mouse", "ultimate_power", "disable_usb_suspend"):
+                    self.tweaks.apply_tweak(tid, True)
+                self._send({
+                    "type": "toast",
+                    "body": f"Игровой буст: ОЗУ +{ram_res.get('freedMb', 0)} МБ, Temp +{temp_res.get('freedMb', 0)} МБ, питание и USB ускорены",
+                })
+                self._send({"type": "action_result", "action": action, "ok": True})
+                self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
+                self._poll_trigger.set()
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "save_baseline":
+            m = self._last_metrics or self.monitor.get_metrics()
+            g = self._last_gaming or self.gaming.get_timer_status()
+            snap = self.gaming.save_baseline(m, g.get("currentMs", 15.6))
+            self._send({"type": "toast", "body": "Зафиксирована точка «Было» — сравнение с текущим состоянием активно"})
+            self._send({"type": "action_result", "action": action, "ok": True, "baseline": snap})
+            self._poll_trigger.set()
 
         elif action == "refresh_tweaks":
-            self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
+            threading.Thread(target=lambda: self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()}), daemon=True).start()
 
         elif action == "apply_tweak":
-            res = self.tweaks.apply_tweak(cmd.get("id"), bool(cmd.get("enabled")))
-            self._send({"type": "action_result", "action": action, **res})
-            self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
+            tid = cmd.get("id")
+            en = bool(cmd.get("enabled"))
+            def _bg():
+                res = self.tweaks.apply_tweak(tid, en)
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": "Параметр применён" if en else "Параметр отключён / откачен"})
+                self._send({"type": "action_result", "action": action, **res})
+                self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
+            threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "revert_all_tweaks":
-            res = self.tweaks.revert_all()
-            if res.get("ok"):
-                self._send({"type": "toast", "body": f"Откачено изменений: {res.get('reverted', 0)}"})
-            self._send({"type": "action_result", "action": action, **res})
-            self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
+            def _bg():
+                res = self.tweaks.revert_all()
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": f"Откачено изменений: {res.get('reverted', 0)}"})
+                elif res.get("needsAdmin"):
+                    res.setdefault("error", "Для отката части системных твиков нужны права администратора")
+                self._send({"type": "action_result", "action": action, **res})
+                self._send({"type": "tweaks_list", "items": self.tweaks.list_tweaks()})
+            threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "create_restore_point":
             def _bg():
@@ -268,13 +361,16 @@ class SystemHubDaemon:
             def _bg():
                 items = list_bloat_apps()
                 self._send({"type": "apps_list", "items": items})
+                self._send({"type": "action_result", "action": action, "ok": True})
             threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "remove_apps":
             pkg_ids = cmd.get("packageIds") or []
             def _bg():
                 res = remove_appx_packages(pkg_ids)
-                self._send({"type": "toast", "body": f"Удалено приложений: {res.get('removed', 0)}"})
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": f"Удалено приложений: {res.get('removed', 0)}"})
+                self._send({"type": "action_result", "action": action, **res})
                 self._send({"type": "apps_list", "items": list_bloat_apps()})
             threading.Thread(target=_bg, daemon=True).start()
 
@@ -285,9 +381,38 @@ class SystemHubDaemon:
                 self._save_config()
                 self._poll_trigger.set()
 
+        elif action == "add_custom_server":
+            name = (cmd.get("name") or "").strip()
+            host = (cmd.get("host") or "").strip()
+            if not host:
+                self._send({"type": "action_result", "action": action, "ok": False, "error": "Укажите IP или домен сервера"})
+                return
+            srv_list = list(self.config.get("customServers") or [])
+            srv_list = [s for s in srv_list if s.get("host") != host]
+            srv_list.append({
+                "id": f"custom_{int(time.time() * 1000) % 1000000}",
+                "name": name or host,
+                "host": host,
+                "region": "Свой сервер",
+                "custom": True,
+            })
+            self.config["customServers"] = srv_list
+            self._save_config()
+            self._send({"type": "toast", "body": f"Сервер добавлен: {name or host}"})
+            self._poll_trigger.set()
+
+        elif action == "remove_custom_server":
+            sid = cmd.get("id")
+            srv_list = [s for s in (self.config.get("customServers") or []) if s.get("id") != sid and s.get("host") != sid]
+            self.config["customServers"] = srv_list
+            self._save_config()
+            self._send({"type": "toast", "body": "Свой сервер удалён"})
+            self._poll_trigger.set()
+
         elif action == "ping_servers":
             def _bg():
-                res = self.gaming.ping_servers()
+                res = self.gaming.ping_servers(self.config.get("customServers", []))
+                self._last_ping = res
                 self._send({"type": "ping_result", "items": res})
             threading.Thread(target=_bg, daemon=True).start()
 
@@ -296,10 +421,14 @@ class SystemHubDaemon:
                 res = self.gaming.clean_game_caches()
                 dns_txt = "DNS сброшен" if res.get("dnsFlushed") else "Кэш"
                 self._send({"type": "toast", "body": f"{dns_txt}, кэш шейдеров очищен: {res.get('freedMb', 0)} МБ"})
+                self._send({"type": "action_result", "action": action, **res})
             threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "refresh_network":
-            threading.Thread(target=self._emit_network_snapshot, daemon=True).start()
+            def _bg():
+                self._emit_network_snapshot()
+                self._send({"type": "action_result", "action": action, "ok": True})
+            threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "benchmark_dns":
             def _bg():
@@ -339,7 +468,16 @@ class SystemHubDaemon:
             host = cmd.get("host", "162.254.198.1")
             def _bg():
                 res = self.network.run_traceroute(host)
+                self._last_traceroute = res
                 self._send({"type": "traceroute_result", **res})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "run_bufferbloat":
+            host = cmd.get("host", "1.1.1.1")
+            def _bg():
+                res = self.network.run_bufferbloat_test(host)
+                self._last_bufferbloat = res
+                self._send({"type": "bufferbloat_result", **res})
             threading.Thread(target=_bg, daemon=True).start()
 
         elif action == "turbo_network_boost":
@@ -383,8 +521,72 @@ class SystemHubDaemon:
         elif action == "stop_live_ping":
             self._stop_live_ping()
 
+        elif action == "scan_junk":
+            def _bg():
+                items = scan_junk_categories()
+                self._send({"type": "junk_scan", "items": items})
+                self._send({"type": "action_result", "action": action, "ok": True})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "clean_junk":
+            cat_ids = cmd.get("catIds") or []
+            def _bg():
+                res = clean_junk_categories(cat_ids)
+                self._send({"type": "toast", "body": f"Очищено игрового/системного кэша: {res.get('freedMb', 0)} МБ"})
+                self._send({"type": "action_result", "action": action, **res})
+                self._send({"type": "junk_scan", "items": scan_junk_categories()})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "analyze_disk":
+            drive = cmd.get("drive", "C:")
+            def _bg():
+                res = analyze_disk_space(drive)
+                self._send({"type": "disk_analysis", **res})
+                self._send({"type": "action_result", "action": action, "ok": bool(res.get("ok"))})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "ai_test":
+            def _bg():
+                res = self.ai.test_connection(
+                    cmd.get("apiKey", self.config.get("geminiApiKey", "")),
+                    cmd.get("relayUrl", self.config.get("geminiRelayUrl", "")),
+                    cmd.get("proxyUrl", self.config.get("geminiProxyUrl", "")),
+                    cmd.get("model", self.config.get("geminiModel", "")),
+                )
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": f"Gemini подключён ({res.get('model')})"})
+                self._send({"type": "ai_test_result", **res})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "ai_diagnose":
+            focus = cmd.get("focus", "general")
+            def _bg():
+                snap = self._build_ai_snapshot()
+                res = self.ai.diagnose_system(self.config, snap, focus)
+                self._send({"type": "ai_response", **res})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "ai_chat":
+            msg_text = cmd.get("message", "")
+            history = cmd.get("history", [])
+            def _bg():
+                snap = self._build_ai_snapshot()
+                res = self.ai.chat_with_context(self.config, msg_text, snap, history)
+                self._send({"type": "ai_response", **res})
+            threading.Thread(target=_bg, daemon=True).start()
+
+        elif action == "ai_explain":
+            kind = cmd.get("kind", "process")
+            name = cmd.get("name", "")
+            detail = cmd.get("detail", "")
+            def _bg():
+                res = self.ai.explain_item(self.config, kind, name, detail)
+                self._send({"type": "ai_explain_result", **res})
+            threading.Thread(target=_bg, daemon=True).start()
+
         elif action == "quit":
             self._stop_live_ping()
+            self.gaming.restore_background_priorities()
             self.network.sync_wifi_game_guard(None, False)
             self.gaming.set_timer_05ms(False)
             self._stop.set()

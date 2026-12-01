@@ -1,10 +1,20 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+function makeListener(channel) {
+  return (cb) => {
+    const h = (_, data) => cb(data);
+    ipcRenderer.on(channel, h);
+    return () => ipcRenderer.removeListener(channel, h);
+  };
+}
+
 contextBridge.exposeInMainWorld('systemHub', {
   requestAll: () => ipcRenderer.send('daemon:command', { action: 'get_all' }),
   cleanRam: () => ipcRenderer.send('daemon:command', { action: 'clean_ram' }),
+  purgeStandby: () => ipcRenderer.send('daemon:command', { action: 'purge_standby' }),
   cleanTemp: () => ipcRenderer.send('daemon:command', { action: 'clean_temp' }),
   gameBoost: () => ipcRenderer.send('daemon:command', { action: 'game_boost' }),
+  saveBaseline: () => ipcRenderer.send('daemon:command', { action: 'save_baseline' }),
   killProcess: (name) => ipcRenderer.send('daemon:command', { action: 'kill_process', name }),
 
   refreshStartup: () => ipcRenderer.send('daemon:command', { action: 'refresh_startup' }),
@@ -15,7 +25,10 @@ contextBridge.exposeInMainWorld('systemHub', {
   applyTweak: (id, enabled) => ipcRenderer.send('daemon:command', { action: 'apply_tweak', id, enabled }),
   revertAllTweaks: () => ipcRenderer.send('daemon:command', { action: 'revert_all_tweaks' }),
   createRestorePoint: () => ipcRenderer.send('daemon:command', { action: 'create_restore_point' }),
+
   pingServers: () => ipcRenderer.send('daemon:command', { action: 'ping_servers' }),
+  addCustomServer: (name, host) => ipcRenderer.send('daemon:command', { action: 'add_custom_server', name, host }),
+  removeCustomServer: (id) => ipcRenderer.send('daemon:command', { action: 'remove_custom_server', id }),
   cleanGameCaches: () => ipcRenderer.send('daemon:command', { action: 'clean_game_caches' }),
   refreshNetwork: () => ipcRenderer.send('daemon:command', { action: 'refresh_network' }),
   benchmarkDns: () => ipcRenderer.send('daemon:command', { action: 'benchmark_dns' }),
@@ -23,9 +36,19 @@ contextBridge.exposeInMainWorld('systemHub', {
   setWifiAutoconfig: (enabled) => ipcRenderer.send('daemon:command', { action: 'set_wifi_autoconfig', enabled }),
   flushNetwork: () => ipcRenderer.send('daemon:command', { action: 'flush_network' }),
   runTraceroute: (host) => ipcRenderer.send('daemon:command', { action: 'run_traceroute', host }),
+  runBufferbloat: (host) => ipcRenderer.send('daemon:command', { action: 'run_bufferbloat', host }),
   turboNetworkBoost: () => ipcRenderer.send('daemon:command', { action: 'turbo_network_boost' }),
   startLivePing: (host) => ipcRenderer.send('daemon:command', { action: 'start_live_ping', host }),
   stopLivePing: () => ipcRenderer.send('daemon:command', { action: 'stop_live_ping' }),
+
+  scanJunk: () => ipcRenderer.send('daemon:command', { action: 'scan_junk' }),
+  cleanJunk: (catIds) => ipcRenderer.send('daemon:command', { action: 'clean_junk', catIds }),
+  analyzeDisk: (drive) => ipcRenderer.send('daemon:command', { action: 'analyze_disk', drive }),
+
+  aiTest: (params) => ipcRenderer.send('daemon:command', { action: 'ai_test', ...params }),
+  aiDiagnose: (focus) => ipcRenderer.send('daemon:command', { action: 'ai_diagnose', focus }),
+  aiChat: (message, history) => ipcRenderer.send('daemon:command', { action: 'ai_chat', message, history }),
+  aiExplain: (kind, name, detail) => ipcRenderer.send('daemon:command', { action: 'ai_explain', kind, name, detail }),
 
   refreshApps: () => ipcRenderer.send('daemon:command', { action: 'refresh_apps' }),
   removeApps: (packageIds) => ipcRenderer.send('daemon:command', { action: 'remove_apps', packageIds }),
@@ -39,64 +62,22 @@ contextBridge.exposeInMainWorld('systemHub', {
   minimizeWindow: () => ipcRenderer.send('window:minimize'),
   hideToTray: () => ipcRenderer.send('window:hide'),
 
-  onMetrics: (cb) => {
-    const h = (_, data) => cb(data);
-    ipcRenderer.on('daemon:metrics', h);
-    return () => ipcRenderer.removeListener('daemon:metrics', h);
-  },
-  onStartupList: (cb) => {
-    const h = (_, items) => cb(items);
-    ipcRenderer.on('daemon:startup', h);
-    return () => ipcRenderer.removeListener('daemon:startup', h);
-  },
-  onTweaksList: (cb) => {
-    const h = (_, items) => cb(items);
-    ipcRenderer.on('daemon:tweaks', h);
-    return () => ipcRenderer.removeListener('daemon:tweaks', h);
-  },
-  onAppsList: (cb) => {
-    const h = (_, items) => cb(items);
-    ipcRenderer.on('daemon:apps', h);
-    return () => ipcRenderer.removeListener('daemon:apps', h);
-  },
-  onPingResult: (cb) => {
-    const h = (_, items) => cb(items);
-    ipcRenderer.on('daemon:ping', h);
-    return () => ipcRenderer.removeListener('daemon:ping', h);
-  },
-  onNetworkInfo: (cb) => {
-    const h = (_, data) => cb(data);
-    ipcRenderer.on('daemon:network-info', h);
-    return () => ipcRenderer.removeListener('daemon:network-info', h);
-  },
-  onDnsBenchmark: (cb) => {
-    const h = (_, items) => cb(items);
-    ipcRenderer.on('daemon:dns-benchmark', h);
-    return () => ipcRenderer.removeListener('daemon:dns-benchmark', h);
-  },
-  onLivePing: (cb) => {
-    const h = (_, data) => cb(data);
-    ipcRenderer.on('daemon:live-ping', h);
-    return () => ipcRenderer.removeListener('daemon:live-ping', h);
-  },
-  onTraceroute: (cb) => {
-    const h = (_, data) => cb(data);
-    ipcRenderer.on('daemon:traceroute', h);
-    return () => ipcRenderer.removeListener('daemon:traceroute', h);
-  },
-  onActionResult: (cb) => {
-    const h = (_, data) => cb(data);
-    ipcRenderer.on('daemon:action-result', h);
-    return () => ipcRenderer.removeListener('daemon:action-result', h);
-  },
-  onToast: (cb) => {
-    const h = (_, data) => cb(data);
-    ipcRenderer.on('daemon:toast', h);
-    return () => ipcRenderer.removeListener('daemon:toast', h);
-  },
-  onAppSettings: (cb) => {
-    const h = (_, data) => cb(data);
-    ipcRenderer.on('app:settings', h);
-    return () => ipcRenderer.removeListener('app:settings', h);
-  },
+  onMetrics: makeListener('daemon:metrics'),
+  onStartupList: makeListener('daemon:startup'),
+  onTweaksList: makeListener('daemon:tweaks'),
+  onAppsList: makeListener('daemon:apps'),
+  onPingResult: makeListener('daemon:ping'),
+  onNetworkInfo: makeListener('daemon:network-info'),
+  onDnsBenchmark: makeListener('daemon:dns-benchmark'),
+  onLivePing: makeListener('daemon:live-ping'),
+  onTraceroute: makeListener('daemon:traceroute'),
+  onBufferbloat: makeListener('daemon:bufferbloat'),
+  onJunkScan: makeListener('daemon:junk-scan'),
+  onDiskAnalysis: makeListener('daemon:disk-analysis'),
+  onAiTest: makeListener('daemon:ai-test'),
+  onAiResponse: makeListener('daemon:ai-response'),
+  onAiExplain: makeListener('daemon:ai-explain'),
+  onActionResult: makeListener('daemon:action-result'),
+  onToast: makeListener('daemon:toast'),
+  onAppSettings: makeListener('app:settings'),
 });

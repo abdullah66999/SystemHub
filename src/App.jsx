@@ -13,23 +13,28 @@ import {
   ShieldCheck,
   ShieldAlert,
   Network,
+  HardDrive,
+  Sparkles,
 } from 'lucide-react';
 import { OverviewPanel } from './components/OverviewPanel.jsx';
 import { GamingPanel } from './components/GamingPanel.jsx';
+import { NetworkPanel } from './components/NetworkPanel.jsx';
+import { DiskPanel } from './components/DiskPanel.jsx';
 import { ProcessesPanel } from './components/ProcessesPanel.jsx';
 import { StartupPanel } from './components/StartupPanel.jsx';
 import { TweaksPanel } from './components/TweaksPanel.jsx';
 import { AppsPanel } from './components/AppsPanel.jsx';
 import { SettingsModal } from './components/SettingsModal.jsx';
-import { NetworkPanel } from './components/NetworkPanel.jsx';
+import { AiDrawer } from './components/AiDrawer.jsx';
 
 const NAV_ITEMS = [
   { id: 'overview', label: 'Мониторинг и ОЗУ', icon: Activity },
   { id: 'gaming', label: 'Игры и FPS', icon: Gamepad2 },
   { id: 'network', label: 'Пинг и сеть', icon: Network },
+  { id: 'disk', label: 'Диск и чистка', icon: HardDrive },
   { id: 'processes', label: 'Процессы', icon: ListTree },
   { id: 'startup', label: 'Автозагрузка', icon: Power },
-  { id: 'tweaks', label: 'Твики Windows', icon: Sliders },
+  { id: 'tweaks', label: 'Твики и Анти-ИИ', icon: Sliders },
   { id: 'apps', label: 'Встроенные программы', icon: PackageMinus },
 ];
 
@@ -37,13 +42,23 @@ export default function App() {
   const [tab, setTab] = useState('overview');
   const [metrics, setMetrics] = useState(null);
   const [gaming, setGaming] = useState(null);
+  const [thieves, setThieves] = useState([]);
+  const [baseline, setBaseline] = useState(null);
+
   const [pingResults, setPingResults] = useState([]);
   const [pinging, setPinging] = useState(false);
+  const [cleaningCache, setCleaningCache] = useState(false);
+
   const [processes, setProcesses] = useState([]);
   const [startup, setStartup] = useState([]);
+  const [refreshingStartup, setRefreshingStartup] = useState(false);
   const [tweaks, setTweaks] = useState([]);
+  const [pendingTweakId, setPendingTweakId] = useState(null);
   const [apps, setApps] = useState([]);
   const [appsLoaded, setAppsLoaded] = useState(false);
+  const [refreshingApps, setRefreshingApps] = useState(false);
+  const [removingApps, setRemovingApps] = useState(false);
+
   const [networkInfo, setNetworkInfo] = useState(null);
   const [networkProcesses, setNetworkProcesses] = useState([]);
   const [dnsResults, setDnsResults] = useState([]);
@@ -53,14 +68,37 @@ export default function App() {
   const [livePingHost, setLivePingHost] = useState('162.254.198.1');
   const [traceroute, setTraceroute] = useState(null);
   const [tracerouting, setTracerouting] = useState(false);
+  const [bufferbloat, setBufferbloat] = useState(null);
+  const [bufferbloating, setBufferbloating] = useState(false);
+
+  const [junkItems, setJunkItems] = useState([]);
+  const [scanningJunk, setScanningJunk] = useState(false);
+  const [cleaningJunk, setCleaningJunk] = useState(false);
+  const [diskAnalysis, setDiskAnalysis] = useState(null);
+  const [analyzingDisk, setAnalyzingDisk] = useState(false);
+
+  const [aiOpen, setAiOpen] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiMessages, setAiMessages] = useState([]);
+  const [aiExplain, setAiExplain] = useState(null);
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState(null);
+
   const [config, setConfig] = useState({
     pollIntervalSec: 2,
     autoCleanRam: false,
     autoCleanThresholdPct: 80,
     gameAutoBoost: false,
     gameAutoCleanRam: true,
+    autoStandbyIslc: true,
+    gameFocusBg: false,
     manualTimer05ms: false,
     wifiAntiScanOnGame: true,
+    customServers: [],
+    geminiApiKey: '',
+    geminiRelayUrl: '',
+    geminiProxyUrl: '',
+    geminiModel: 'gemini-3.1-flash-lite-preview',
   });
   const [appSettings, setAppSettings] = useState({ autoLaunch: false, startMinimized: false });
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -100,7 +138,7 @@ export default function App() {
   const showToast = useCallback((text) => {
     setToast(text);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(null), 2800);
+    toastTimerRef.current = setTimeout(() => setToast(null), 4000);
   }, []);
 
   useEffect(() => {
@@ -110,19 +148,37 @@ export default function App() {
     const u1 = api.onMetrics((data) => {
       if (data.metrics) setMetrics(data.metrics);
       if (data.gaming) setGaming(data.gaming);
+      if (data.thieves) setThieves(data.thieves);
+      if (data.baseline !== undefined) setBaseline(data.baseline);
       if (data.processes) setProcesses(data.processes);
       if (data.networkProcs) setNetworkProcesses(data.networkProcs);
       if (data.config) setConfig((p) => ({ ...p, ...data.config }));
     });
-    const u2 = api.onStartupList((items) => setStartup(items || []));
-    const u3 = api.onTweaksList((items) => setTweaks(items || []));
+    const u2 = api.onStartupList((items) => {
+      setStartup(items || []);
+      setRefreshingStartup(false);
+    });
+    const u3 = api.onTweaksList((items) => {
+      setTweaks(items || []);
+      setPendingTweakId(null);
+    });
     const u4 = api.onAppsList((items) => {
       setApps(items || []);
       setAppsLoaded(true);
+      setRefreshingApps(false);
+      setRemovingApps(false);
     });
     const u5 = api.onToast((m) => m?.body && showToast(m.body));
     const u6 = api.onActionResult((res) => {
       setBusyAction(null);
+      if (res?.action === 'apply_tweak') setPendingTweakId(null);
+      if (res?.action === 'clean_game_caches') setCleaningCache(false);
+      if (res?.action === 'refresh_startup') setRefreshingStartup(false);
+      if (res?.action === 'refresh_apps') setRefreshingApps(false);
+      if (res?.action === 'remove_apps') setRemovingApps(false);
+      if (res?.action === 'scan_junk') setScanningJunk(false);
+      if (res?.action === 'clean_junk') setCleaningJunk(false);
+      if (res?.action === 'analyze_disk') setAnalyzingDisk(false);
       if (res?.ok === false && res?.error) showToast(res.error);
     });
     const u7 = api.onAppSettings((s) => s && setAppSettings((p) => ({ ...p, ...s })));
@@ -145,25 +201,44 @@ export default function App() {
       setTraceroute(result || null);
       setTracerouting(false);
     });
+    const u13 = api.onBufferbloat?.((result) => {
+      setBufferbloat(result || null);
+      setBufferbloating(false);
+    });
+    const u14 = api.onJunkScan?.((items) => {
+      setJunkItems(items || []);
+      setScanningJunk(false);
+    });
+    const u15 = api.onDiskAnalysis?.((result) => {
+      setDiskAnalysis(result || null);
+      setAnalyzingDisk(false);
+    });
+    const u16 = api.onAiTest?.((res) => {
+      setAiTesting(false);
+      setAiTestResult(res);
+    });
+    const u17 = api.onAiResponse?.((res) => {
+      setAiLoading(false);
+      setAiMessages((prev) => [...prev, { role: 'ai', data: res?.ok ? res.data : null, error: res?.ok ? null : res?.error }]);
+    });
+    const u18 = api.onAiExplain?.((res) => {
+      setAiLoading(false);
+      if (res?.ok && res?.data) {
+        setAiExplain({ name: res.name, ...res.data });
+      } else {
+        setAiMessages((prev) => [...prev, { role: 'ai', error: res?.error || 'Не удалось получить ответ от Gemini' }]);
+      }
+    });
 
     api.requestAll();
     api.requestAppSettings();
 
     return () => {
-      u1?.();
-      u2?.();
-      u3?.();
-      u4?.();
-      u5?.();
-      u6?.();
-      u7?.();
-      u8?.();
-      u9?.();
-      u10?.();
-      u11?.();
-      u12?.();
+      [u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16, u17, u18].forEach((fn) => fn?.());
     };
   }, [showToast]);
+
+  const isAdmin = Boolean(metrics?.isAdmin);
 
   const handleToggleLivePing = useCallback(
     (host) => {
@@ -191,6 +266,84 @@ export default function App() {
     [livePingActive]
   );
 
+  const handleApplyTweak = useCallback(
+    (id, enabled, needsAdminLock) => {
+      if (needsAdminLock) {
+        showToast('Нужны права администратора — нажмите «Режим Админа» в шапке окна');
+        return;
+      }
+      setPendingTweakId(id);
+      window.systemHub?.applyTweak(id, enabled);
+    },
+    [showToast]
+  );
+
+  const handleToggleStartup = useCallback(
+    (id, enabled, needsAdminLock) => {
+      if (needsAdminLock) {
+        showToast('Для системных пунктов и планировщика нажмите «Режим Админа» вверху');
+        return;
+      }
+      window.systemHub?.toggleStartup(id, enabled);
+    },
+    [showToast]
+  );
+
+  const handleDiagnoseAi = useCallback((focus = 'general') => {
+    setAiOpen(true);
+    setAiExplain(null);
+    setAiLoading(true);
+    window.systemHub?.aiDiagnose?.(focus);
+  }, []);
+
+  const handleSendAiChat = useCallback(
+    (text) => {
+      setAiMessages((prev) => [...prev, { role: 'user', text }]);
+      setAiLoading(true);
+      const history = aiMessages
+        .filter((m) => m.text || m.data?.summary)
+        .slice(-6)
+        .map((m) => ({ role: m.role, text: m.text || m.data?.summary || '' }));
+      window.systemHub?.aiChat?.(text, history);
+    },
+    [aiMessages]
+  );
+
+  const handleAskAiExplain = useCallback((kind, name, detail) => {
+    setAiOpen(true);
+    setAiExplain(null);
+    setAiLoading(true);
+    window.systemHub?.aiExplain?.(kind, name, detail);
+  }, []);
+
+  const handleRunAiAction = useCallback(
+    (act) => {
+      const api = window.systemHub;
+      if (!api || !act) return;
+      if (act.actionType === 'apply_tweak' && act.param) {
+        setPendingTweakId(act.param);
+        api.applyTweak(act.param, true);
+      } else if (act.actionType === 'turbo_network') {
+        setBusyAction('turbo_network');
+        api.turboNetworkBoost?.();
+      } else if (act.actionType === 'clean_ram') {
+        setBusyAction('clean_ram');
+        api.cleanRam?.();
+      } else if (act.actionType === 'purge_standby') {
+        setBusyAction('purge_standby');
+        api.purgeStandby?.();
+      } else if (act.actionType === 'flush_network') {
+        setBusyAction('flush_network');
+        api.flushNetwork?.();
+      } else if (act.actionType === 'set_dns' && act.param) {
+        api.setDnsPreset?.(act.param);
+      } else if (act.actionType === 'kill_process' && act.param) {
+        api.killProcess?.(act.param);
+      }
+    },
+    []
+  );
+
   const switchTab = (next) => {
     if (next === tab) return;
     if (tab === 'network' && livePingActive) {
@@ -208,8 +361,6 @@ export default function App() {
       flushSync(() => setTab(next));
     });
   };
-
-  const isAdmin = Boolean(metrics?.isAdmin);
 
   return (
     <div className="app-shell">
@@ -243,6 +394,16 @@ export default function App() {
 
         <div className="flex items-center gap-1.5 titlebar-no-drag">
           <button
+            type="button"
+            onClick={() => setAiOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[12px] font-semibold text-[#007AFF] ios-spring cursor-pointer"
+            title="Открыть ИИ-помощник Google Gemini"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            Gemini ИИ
+          </button>
+
+          <button
             onClick={() => setSettingsOpen(true)}
             aria-label="Настройки"
             title="Настройки"
@@ -272,7 +433,7 @@ export default function App() {
       </header>
 
       {toast && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 liquid-glass-strong px-4 py-2 rounded-full text-[13px] font-medium stagger-reveal">
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 liquid-glass-strong px-4 py-2 rounded-full text-[13px] font-medium stagger-reveal max-w-[85vw] text-center">
           {toast}
         </div>
       )}
@@ -313,6 +474,10 @@ export default function App() {
                   {metrics.ramUsedGb} / {metrics.ramTotalGb} ГБ
                 </span>
               </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--text-secondary)]">Standby</span>
+                <span className="font-semibold tabular-nums">{metrics.standbyRamMb ?? 0} МБ</span>
+              </div>
             </div>
           )}
         </aside>
@@ -321,22 +486,38 @@ export default function App() {
           {tab === 'overview' && (
             <OverviewPanel
               metrics={metrics}
+              gaming={gaming}
               config={config}
+              baseline={baseline}
+              isAdmin={isAdmin}
               busyAction={busyAction}
               onCleanRam={() => {
                 setBusyAction('clean_ram');
                 window.systemHub?.cleanRam();
               }}
-              onCleanTemp={() => window.systemHub?.cleanTemp()}
-              onGameBoost={() => window.systemHub?.gameBoost()}
+              onPurgeStandby={() => {
+                setBusyAction('purge_standby');
+                window.systemHub?.purgeStandby?.();
+              }}
+              onCleanTemp={() => {
+                setBusyAction('clean_temp');
+                window.systemHub?.cleanTemp();
+              }}
+              onGameBoost={() => {
+                setBusyAction('game_boost');
+                window.systemHub?.gameBoost();
+              }}
               onRestorePoint={() => {
                 setBusyAction('restore_point');
                 window.systemHub?.createRestorePoint();
               }}
+              onSaveBaseline={() => window.systemHub?.saveBaseline?.()}
               onUpdateConfig={(patch) => {
                 setConfig((p) => ({ ...p, ...patch }));
                 window.systemHub?.setConfig(patch);
               }}
+              onOpenAiDiag={() => handleDiagnoseAi('general')}
+              onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
             />
           )}
 
@@ -345,57 +526,28 @@ export default function App() {
               gaming={gaming}
               config={config}
               tweaks={tweaks}
+              thieves={thieves}
               isAdmin={isAdmin}
+              pendingTweakId={pendingTweakId}
               pingResults={pingResults}
               pinging={pinging}
+              cleaningCache={cleaningCache}
               onUpdateConfig={(patch) => {
                 setConfig((p) => ({ ...p, ...patch }));
                 window.systemHub?.setConfig(patch);
               }}
-              onApplyTweak={(id, val) => window.systemHub?.applyTweak(id, val)}
+              onApplyTweak={handleApplyTweak}
               onPingServers={() => {
                 setPinging(true);
                 window.systemHub?.pingServers?.();
               }}
-              onCleanCaches={() => window.systemHub?.cleanGameCaches?.()}
-              onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
-            />
-          )}
-
-          {tab === 'processes' && (
-            <ProcessesPanel
-              processes={processes}
+              onCleanCaches={() => {
+                setCleaningCache(true);
+                window.systemHub?.cleanGameCaches?.();
+              }}
               onKillProcess={(name) => window.systemHub?.killProcess(name)}
-            />
-          )}
-
-          {tab === 'startup' && (
-            <StartupPanel
-              items={startup}
-              isAdmin={isAdmin}
-              onRefresh={() => window.systemHub?.refreshStartup()}
-              onToggle={(id, val) => window.systemHub?.toggleStartup(id, val)}
-              onDelete={(id) => window.systemHub?.deleteStartup(id)}
+              onOpenAiDiag={() => handleDiagnoseAi('fps')}
               onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
-            />
-          )}
-
-          {tab === 'tweaks' && (
-            <TweaksPanel
-              tweaks={tweaks}
-              isAdmin={isAdmin}
-              onApplyTweak={(id, val) => window.systemHub?.applyTweak(id, val)}
-              onRevertAll={() => window.systemHub?.revertAllTweaks()}
-              onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
-            />
-          )}
-
-          {tab === 'apps' && (
-            <AppsPanel
-              apps={apps}
-              loaded={appsLoaded}
-              onRefresh={() => window.systemHub?.refreshApps()}
-              onRemoveApps={(ids) => window.systemHub?.removeApps(ids)}
             />
           )}
 
@@ -412,43 +564,154 @@ export default function App() {
               livePingHost={livePingHost}
               traceroute={traceroute}
               tracerouting={tracerouting}
+              bufferbloat={bufferbloat}
+              bufferbloating={bufferbloating}
               tweaks={tweaks}
+              pendingTweakId={pendingTweakId}
               config={config}
               isAdmin={isAdmin}
               busyAction={busyAction}
-              onRefreshNetwork={() => window.systemHub?.refreshNetwork?.()}
+              onRefreshNetwork={() => {
+                setBusyAction('refresh_network');
+                window.systemHub?.refreshNetwork?.();
+              }}
               onTurboBoost={() => {
                 setBusyAction('turbo_network');
                 window.systemHub?.turboNetworkBoost?.();
               }}
-              onFlushNetwork={() => window.systemHub?.flushNetwork?.()}
+              onFlushNetwork={() => {
+                setBusyAction('flush_network');
+                window.systemHub?.flushNetwork?.();
+              }}
               onPingServers={() => {
                 setPinging(true);
                 window.systemHub?.pingServers?.();
               }}
+              onAddCustomServer={(name, host) => window.systemHub?.addCustomServer?.(name, host)}
+              onRemoveCustomServer={(id) => window.systemHub?.removeCustomServer?.(id)}
               onBenchmarkDns={() => {
                 setBenchmarkingDns(true);
                 window.systemHub?.benchmarkDns?.();
               }}
               onSetDnsPreset={(presetId) => window.systemHub?.setDnsPreset?.(presetId)}
-              onSetWifiAutoconfig={(enabled) => window.systemHub?.setWifiAutoconfig?.(enabled)}
+              onSetWifiAutoconfig={(enabled) => {
+                setBusyAction('set_wifi_autoconfig');
+                window.systemHub?.setWifiAutoconfig?.(enabled);
+              }}
               onToggleLivePing={handleToggleLivePing}
               onSelectLiveHost={handleSelectLiveHost}
               onRunTraceroute={(host) => {
                 setTracerouting(true);
                 window.systemHub?.runTraceroute?.(host);
               }}
-              onApplyTweak={(id, val) => window.systemHub?.applyTweak(id, val)}
+              onRunBufferbloat={(host) => {
+                setBufferbloating(true);
+                window.systemHub?.runBufferbloat?.(host);
+              }}
+              onApplyTweak={handleApplyTweak}
               onUpdateConfig={(patch) => {
                 setConfig((p) => ({ ...p, ...patch }));
                 window.systemHub?.setConfig(patch);
               }}
               onKillProcess={(name) => window.systemHub?.killProcess(name)}
+              onOpenAiDiag={() => handleDiagnoseAi('network')}
+              onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
+            />
+          )}
+
+          {tab === 'disk' && (
+            <DiskPanel
+              metrics={metrics}
+              junkItems={junkItems}
+              diskAnalysis={diskAnalysis}
+              scanningJunk={scanningJunk}
+              cleaningJunk={cleaningJunk}
+              analyzingDisk={analyzingDisk}
+              isAdmin={isAdmin}
+              onScanJunk={() => {
+                setScanningJunk(true);
+                window.systemHub?.scanJunk?.();
+              }}
+              onCleanJunk={(ids) => {
+                setCleaningJunk(true);
+                window.systemHub?.cleanJunk?.(ids);
+              }}
+              onAnalyzeDisk={(drive) => {
+                setAnalyzingDisk(true);
+                window.systemHub?.analyzeDisk?.(drive);
+              }}
+              onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
+            />
+          )}
+
+          {tab === 'processes' && (
+            <ProcessesPanel
+              processes={processes}
+              onKillProcess={(name) => window.systemHub?.killProcess(name)}
+              onAskAi={handleAskAiExplain}
+            />
+          )}
+
+          {tab === 'startup' && (
+            <StartupPanel
+              items={startup}
+              isAdmin={isAdmin}
+              refreshing={refreshingStartup}
+              onRefresh={() => {
+                setRefreshingStartup(true);
+                window.systemHub?.refreshStartup();
+              }}
+              onToggle={handleToggleStartup}
+              onDelete={(id) => window.systemHub?.deleteStartup(id)}
+              onAskAi={handleAskAiExplain}
+              onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
+            />
+          )}
+
+          {tab === 'tweaks' && (
+            <TweaksPanel
+              tweaks={tweaks}
+              isAdmin={isAdmin}
+              pendingTweakId={pendingTweakId}
+              onApplyTweak={handleApplyTweak}
+              onRevertAll={() => window.systemHub?.revertAllTweaks()}
+              onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
+            />
+          )}
+
+          {tab === 'apps' && (
+            <AppsPanel
+              apps={apps}
+              loaded={appsLoaded}
+              refreshing={refreshingApps}
+              removing={removingApps}
+              isAdmin={isAdmin}
+              onRefresh={() => {
+                setRefreshingApps(true);
+                window.systemHub?.refreshApps();
+              }}
+              onRemoveApps={(ids) => {
+                setRemovingApps(true);
+                window.systemHub?.removeApps(ids);
+              }}
               onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
             />
           )}
         </main>
       </div>
+
+      <AiDrawer
+        open={aiOpen}
+        onClose={() => setAiOpen(false)}
+        config={config}
+        aiLoading={aiLoading}
+        aiMessages={aiMessages}
+        aiExplain={aiExplain}
+        onDiagnose={handleDiagnoseAi}
+        onSendChat={handleSendAiChat}
+        onRunAction={handleRunAiAction}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
 
       <SettingsModal
         open={settingsOpen}
@@ -458,6 +721,8 @@ export default function App() {
         onThemeChange={handleThemeChange}
         config={config}
         appSettings={appSettings}
+        aiTesting={aiTesting}
+        aiTestResult={aiTestResult}
         onUpdateConfig={(patch) => {
           setConfig((p) => ({ ...p, ...patch }));
           window.systemHub?.setConfig(patch);
@@ -465,6 +730,11 @@ export default function App() {
         onSetAppSettings={(patch) => {
           setAppSettings((p) => ({ ...p, ...patch }));
           window.systemHub?.setAppSettings(patch);
+        }}
+        onTestAi={(params) => {
+          setAiTesting(true);
+          setAiTestResult(null);
+          window.systemHub?.aiTest?.(params);
         }}
       />
     </div>

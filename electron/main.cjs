@@ -23,7 +23,6 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
-// 120 FPS плавность GPU при открытом окне + минимальная RAM в трее за счёт выгрузки окна
 app.commandLine.appendSwitch('js-flags', '--max-old-space-size=64');
 app.commandLine.appendSwitch('disk-cache-size', '5242880');
 app.commandLine.appendSwitch('disable-features', 'Spellcheck,Translate,BackForwardCache,MediaRouter,CalculateNativeWinOcclusion');
@@ -55,10 +54,8 @@ const MIME_TYPES = {
   '.woff2': 'font/woff2',
 };
 
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-}
+const isRelaunch = process.argv.includes('--relaunch');
+let gotLock = app.requestSingleInstanceLock();
 
 let mainWindow = null;
 let tray = null;
@@ -68,6 +65,12 @@ let latestMetrics = null;
 let latestStartup = null;
 let latestTweaks = null;
 let latestNetworkInfo = null;
+let latestPing = null;
+let latestDnsBenchmark = null;
+let latestTraceroute = null;
+let latestBufferbloat = null;
+let latestJunkScan = null;
+let latestDiskAnalysis = null;
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const APP_DIR = app.isPackaged ? app.getAppPath() : ROOT_DIR;
@@ -119,6 +122,22 @@ function saveAppSettings(patch) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('app:settings', appSettings);
   }
+}
+
+function sendCachedSnapshot(targetWin) {
+  if (!targetWin || targetWin.isDestroyed()) return;
+  const wc = targetWin.webContents;
+  if (latestMetrics) wc.send('daemon:metrics', latestMetrics);
+  if (latestStartup) wc.send('daemon:startup', latestStartup);
+  if (latestTweaks) wc.send('daemon:tweaks', latestTweaks);
+  if (latestNetworkInfo) wc.send('daemon:network-info', latestNetworkInfo);
+  if (latestPing) wc.send('daemon:ping', latestPing);
+  if (latestDnsBenchmark) wc.send('daemon:dns-benchmark', latestDnsBenchmark);
+  if (latestTraceroute) wc.send('daemon:traceroute', latestTraceroute);
+  if (latestBufferbloat) wc.send('daemon:bufferbloat', latestBufferbloat);
+  if (latestJunkScan) wc.send('daemon:junk-scan', latestJunkScan);
+  if (latestDiskAnalysis) wc.send('daemon:disk-analysis', latestDiskAnalysis);
+  wc.send('app:settings', appSettings);
 }
 
 function showWindow() {
@@ -200,47 +219,45 @@ function startPythonDaemon() {
           updateTrayFromMetrics(msg);
         } else if (msg.type === 'startup_list') {
           latestStartup = msg.items || [];
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('daemon:startup', latestStartup);
-          }
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:startup', latestStartup);
         } else if (msg.type === 'tweaks_list') {
           latestTweaks = msg.items || [];
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('daemon:tweaks', latestTweaks);
-          }
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:tweaks', latestTweaks);
         } else if (msg.type === 'apps_list') {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('daemon:apps', msg.items || []);
-          }
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:apps', msg.items || []);
         } else if (msg.type === 'ping_result') {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('daemon:ping', msg.items || []);
-          }
+          latestPing = msg.items || [];
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:ping', latestPing);
         } else if (msg.type === 'network_info') {
           latestNetworkInfo = msg;
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('daemon:network-info', msg);
-          }
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:network-info', msg);
         } else if (msg.type === 'dns_benchmark') {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('daemon:dns-benchmark', msg.items || []);
-          }
+          latestDnsBenchmark = msg.items || [];
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:dns-benchmark', latestDnsBenchmark);
         } else if (msg.type === 'live_ping_tick') {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('daemon:live-ping', msg);
-          }
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:live-ping', msg);
         } else if (msg.type === 'traceroute_result') {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('daemon:traceroute', msg);
-          }
+          latestTraceroute = msg;
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:traceroute', msg);
+        } else if (msg.type === 'bufferbloat_result') {
+          latestBufferbloat = msg;
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:bufferbloat', msg);
+        } else if (msg.type === 'junk_scan') {
+          latestJunkScan = msg.items || [];
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:junk-scan', latestJunkScan);
+        } else if (msg.type === 'disk_analysis') {
+          latestDiskAnalysis = msg;
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:disk-analysis', msg);
+        } else if (msg.type === 'ai_test_result') {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:ai-test', msg);
+        } else if (msg.type === 'ai_response') {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:ai-response', msg);
+        } else if (msg.type === 'ai_explain_result') {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:ai-explain', msg);
         } else if (msg.type === 'action_result') {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('daemon:action-result', msg);
-          }
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:action-result', msg);
         } else if (msg.type === 'toast') {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('daemon:toast', msg);
-          }
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:toast', msg);
         }
       } catch {}
     }
@@ -312,8 +329,8 @@ function createWindow(startHiddenOverride = null) {
   if (startHidden) return;
 
   mainWindow = new BrowserWindow({
-    width: 1140,
-    height: 730,
+    width: 1180,
+    height: 750,
     minWidth: 960,
     minHeight: 620,
     title: 'SystemHub',
@@ -336,13 +353,8 @@ function createWindow(startHiddenOverride = null) {
   else mainWindow.loadURL('app://systemhub/index.html');
 
   mainWindow.webContents.once('did-finish-load', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (latestMetrics) mainWindow.webContents.send('daemon:metrics', latestMetrics);
-    if (latestStartup) mainWindow.webContents.send('daemon:startup', latestStartup);
-    if (latestTweaks) mainWindow.webContents.send('daemon:tweaks', latestTweaks);
-    if (latestNetworkInfo) mainWindow.webContents.send('daemon:network-info', latestNetworkInfo);
-    mainWindow.webContents.send('app:settings', appSettings);
-    mainWindow.focus();
+    sendCachedSnapshot(mainWindow);
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
   });
 
   mainWindow.on('close', (e) => {
@@ -354,11 +366,8 @@ function createWindow(startHiddenOverride = null) {
 }
 
 ipcMain.on('daemon:command', (_, cmd) => {
-  if (cmd?.action === 'get_all' && mainWindow && !mainWindow.isDestroyed()) {
-    if (latestMetrics) mainWindow.webContents.send('daemon:metrics', latestMetrics);
-    if (latestStartup) mainWindow.webContents.send('daemon:startup', latestStartup);
-    if (latestTweaks) mainWindow.webContents.send('daemon:tweaks', latestTweaks);
-    if (latestNetworkInfo) mainWindow.webContents.send('daemon:network-info', latestNetworkInfo);
+  if (cmd?.action === 'get_all') {
+    sendCachedSnapshot(mainWindow);
   }
   sendDaemonCommand(cmd);
 });
@@ -375,14 +384,27 @@ ipcMain.on('app:set-settings', (_, patch) => {
 
 ipcMain.on('app:relaunch-admin', () => {
   const exe = process.execPath.replace(/'/g, "''");
-  const argPart = app.isPackaged ? '' : `-ArgumentList '${ROOT_DIR.replace(/'/g, "''")}'`;
-  const psCmd = `Start-Sleep -Milliseconds 300; Start-Process -FilePath '${exe}' ${argPart} -Verb RunAs`;
+  const argsList = app.isPackaged ? ["'--relaunch'"] : [`'${ROOT_DIR.replace(/'/g, "''")}'`, "'--relaunch'"];
+  const psCmd = `Start-Sleep -Milliseconds 650; Start-Process -FilePath '${exe}' -ArgumentList ${argsList.join(',')} -Verb RunAs`;
+
+  try {
+    app.releaseSingleInstanceLock();
+  } catch {}
+
   spawn('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd], {
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
   }).unref();
+
   isQuitting = true;
+  if (tray) {
+    try { tray.destroy(); } catch {}
+  }
+  sendDaemonCommand({ action: 'quit' });
+  if (daemonProc && !daemonProc.killed) {
+    try { daemonProc.kill(); } catch {}
+  }
   app.quit();
 });
 
@@ -391,12 +413,34 @@ ipcMain.on('window:hide', () => hideWindowToTray());
 
 app.on('second-instance', () => showWindow());
 
-app.whenReady().then(() => {
-  registerAppProtocol();
-  startPythonDaemon();
-  createTray();
-  createWindow();
-});
+function bootApp() {
+  app.whenReady().then(() => {
+    registerAppProtocol();
+    startPythonDaemon();
+    createTray();
+    createWindow();
+  });
+}
+
+if (gotLock) {
+  bootApp();
+} else if (isRelaunch) {
+  // При перезапуске от имени администратора ждём освобождения блокировки старым процессом
+  let tries = 0;
+  const timer = setInterval(() => {
+    tries += 1;
+    gotLock = app.requestSingleInstanceLock();
+    if (gotLock) {
+      clearInterval(timer);
+      bootApp();
+    } else if (tries >= 15) {
+      clearInterval(timer);
+      app.quit();
+    }
+  }, 250);
+} else {
+  app.quit();
+}
 
 app.on('before-quit', () => {
   isQuitting = true;
