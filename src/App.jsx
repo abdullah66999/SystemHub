@@ -81,8 +81,6 @@ export default function App() {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiMessages, setAiMessages] = useState([]);
   const [aiExplain, setAiExplain] = useState(null);
-  const [aiTesting, setAiTesting] = useState(false);
-  const [aiTestResult, setAiTestResult] = useState(null);
 
   const [config, setConfig] = useState({
     pollIntervalSec: 2,
@@ -213,10 +211,6 @@ export default function App() {
       setDiskAnalysis(result || null);
       setAnalyzingDisk(false);
     });
-    const u16 = api.onAiTest?.((res) => {
-      setAiTesting(false);
-      setAiTestResult(res);
-    });
     const u17 = api.onAiResponse?.((res) => {
       setAiLoading(false);
       setAiMessages((prev) => [...prev, { role: 'ai', data: res?.ok ? res.data : null, error: res?.ok ? null : res?.error }]);
@@ -234,7 +228,7 @@ export default function App() {
     api.requestAppSettings();
 
     return () => {
-      [u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16, u17, u18].forEach((fn) => fn?.());
+      [u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u17, u18].forEach((fn) => fn?.());
     };
   }, [showToast]);
 

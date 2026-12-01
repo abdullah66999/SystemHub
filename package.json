@@ -36,6 +36,10 @@
       {
         "from": "public/assets/app_icon.png",
         "to": "assets/app_icon.png"
+      },
+      {
+        "from": "public/assets/tray_icon.png",
+        "to": "assets/tray_icon.png"
       }
     ],
     "win": {

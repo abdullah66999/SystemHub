@@ -97,6 +97,7 @@ const PACKAGED_DAEMON_EXE = path.join(process.resourcesPath || ROOT_DIR, 'backen
 const APP_SETTINGS_PATH = path.join(DATA_DIR, 'systemhub-app.json');
 const APP_ICO_PATH = path.join(ASSETS_DIR, 'app_icon.ico');
 const APP_PNG_PATH = path.join(ASSETS_DIR, 'app_icon.png');
+const APP_TRAY_PATH = path.join(ASSETS_DIR, 'tray_icon.png');
 
 app.setAppUserModelId('com.fozzi.systemhub');
 
@@ -279,7 +280,12 @@ function startPythonDaemon() {
 
 function createTray() {
   try {
-    const icon = nativeImage.createFromPath(fs.existsSync(APP_ICO_PATH) ? APP_ICO_PATH : APP_PNG_PATH);
+    const rawPath = fs.existsSync(APP_TRAY_PATH)
+      ? APP_TRAY_PATH
+      : fs.existsSync(APP_PNG_PATH)
+      ? APP_PNG_PATH
+      : APP_ICO_PATH;
+    const icon = nativeImage.createFromPath(rawPath).resize({ width: 32, height: 32 });
     tray = new Tray(icon);
     tray.setToolTip('SystemHub');
     tray.setContextMenu(
