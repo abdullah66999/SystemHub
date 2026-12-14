@@ -47,6 +47,15 @@ from disk_cleaner import (
 )
 from ai_engine import AiEngine
 from antivirus_engine import AntivirusEngine
+from logs_doctor import (
+    collect_windows_health_logs,
+    fix_gpu_crash_action,
+    reset_network_deep_action,
+    repair_system_files_action,
+    clean_crash_dumps_action,
+)
+
+DEFAULT_RELAY_URL = "https://systemhub-gemini-relay.vercel.app"
 
 DEFAULT_CONFIG = {
     "pollIntervalSec": 2,
@@ -68,9 +77,9 @@ DEFAULT_CONFIG = {
     "aiProvider": "auto",
     "aiBaseUrl": "",
     "geminiApiKey": "",
-    "geminiRelayUrl": "",
+    "geminiRelayUrl": DEFAULT_RELAY_URL,
     "geminiProxyUrl": "",
-    "geminiModel": "gemini-2.5-flash",
+    "geminiModel": "gemini-3.1-flash-lite-preview",
 }
 
 
@@ -113,6 +122,8 @@ class SystemHubDaemon:
                     cfg.update(saved)
             except Exception:
                 pass
+        if not (cfg.get("geminiRelayUrl") or "").strip() and not (cfg.get("geminiApiKey") or "").strip():
+            cfg["geminiRelayUrl"] = DEFAULT_RELAY_URL
         return cfg
 
     def _save_config(self):
@@ -342,6 +353,7 @@ class SystemHubDaemon:
             "lastTraceroute": self._last_traceroute,
             "lastBufferbloat": self._last_bufferbloat,
             "lastSecurityScan": av_summary,
+            "windowsErrorLogs": collect_windows_health_logs(),
             "topProcesses": [
                 {"name": p["name"], "ramMb": p["ramMb"], "cpuPct": p["cpuPercent"], "protected": p["protected"]}
                 for p in (self._last_procs or [])[:16]
@@ -788,6 +800,38 @@ class SystemHubDaemon:
             def _bg():
                 res = self.ai.explain_item(self.config, kind, name, detail)
                 self._send({"type": "ai_explain_result", **res})
+            self._run_bg(action, _bg)
+
+        elif action == "fix_gpu_crash":
+            def _bg():
+                res = fix_gpu_crash_action(self.gaming.clean_game_caches)
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": res.get("message", "Кэш GPU сброшен")})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
+
+        elif action == "reset_network_deep":
+            def _bg():
+                res = reset_network_deep_action()
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": res.get("message", "Сетевой стек сброшен")})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
+
+        elif action == "repair_system_files":
+            def _bg():
+                res = repair_system_files_action()
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": res.get("message", "Проверка SFC / DISM завершена")})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
+
+        elif action == "clean_crash_dumps":
+            def _bg():
+                res = clean_crash_dumps_action()
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": f"Удалено дампов: {res.get('deleted', 0)} (-{res.get('freedMb', 0)} МБ)"})
+                self._send({"type": "action_result", "action": action, **res})
             self._run_bg(action, _bg)
 
         elif action == "av_status":

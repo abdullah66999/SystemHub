@@ -79,6 +79,7 @@ export function AiDrawer({
         <div className="flex flex-wrap gap-1.5">
           {[
             { id: 'general', label: 'Полный диагноз ПК' },
+            { id: 'logs', label: 'Найти сбои в логах' },
             { id: 'fps', label: 'Почему лагает FPS?' },
             { id: 'network', label: 'Почему скачет пинг?' },
           ].map((btn) => (
@@ -123,7 +124,7 @@ export function AiDrawer({
 
           {aiMessages.length === 0 && !aiExplain && (
             <div className="rounded-2xl bg-[var(--glass-subtle)] p-4 text-[12.5px] text-[var(--text-secondary)] leading-relaxed">
-              Нажмите любую кнопку выше или опишите проблему своими словами. ИИ проверит текущие метрики ПК, процессы, трассировку и подскажет, что конкретно исправить.
+              Нажмите любую кнопку выше или опишите проблему своими словами. ИИ проверит свежие ошибки в журнале Windows, вылеты игр, драйверы GPU, температуру, процессы и пинг — и предложит готовые кнопки починки.
             </div>
           )}
 
@@ -154,7 +155,7 @@ export function AiDrawer({
                         ? 'bg-[#007AFF]/14 text-[#007AFF]'
                         : 'bg-[#34C759]/14 text-[#1e9e42] dark:text-[#4ade80]'
                     }`}>
-                      {msg.data.source === 'cloud' ? 'Облако' : 'Локальный ИИ'}
+                      {msg.data.source === 'cloud' ? 'Gemini (Облако)' : 'Локальный ИИ'}
                     </span>
                   </div>
                   <div className="leading-relaxed text-[var(--text-primary)]">{msg.data.summary}</div>

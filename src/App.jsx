@@ -136,9 +136,9 @@ export default function App() {
     aiProvider: 'auto',
     aiBaseUrl: '',
     geminiApiKey: '',
-    geminiRelayUrl: '',
+    geminiRelayUrl: 'https://systemhub-gemini-relay.vercel.app',
     geminiProxyUrl: '',
-    geminiModel: 'gemini-2.5-flash',
+    geminiModel: 'gemini-3.1-flash-lite-preview',
   });
   const [appSettings, setAppSettings] = useState({ autoLaunch: false, startMinimized: false });
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -491,9 +491,18 @@ export default function App() {
         api.setDnsPreset?.(act.param);
       } else if (act.actionType === 'kill_process' && act.param) {
         api.killProcess?.(act.param);
+      } else if (act.actionType === 'fix_gpu_crash') {
+        api.fixGpuCrash?.();
+      } else if (act.actionType === 'reset_network_deep') {
+        api.resetNetworkDeep?.();
+      } else if (act.actionType === 'repair_system_files') {
+        showToast('Запущена проверка системных файлов (DISM + SFC) — это займёт 1–3 минуты…');
+        api.repairSystemFiles?.();
+      } else if (act.actionType === 'clean_crash_dumps') {
+        api.cleanCrashDumps?.();
       }
     },
-    []
+    [showToast]
   );
 
   const switchTab = (next) => {

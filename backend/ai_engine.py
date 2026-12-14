@@ -20,15 +20,22 @@ _AiItemExplain = None
 _AiSecurityVerdict = None
 
 SYSTEM_PROMPT = (
-    "Ты — встроенный игровой ИИ-диагност приложения SystemHub (Windows 10/11). "
+    "Ты — встроенный игровой ИИ-диагност и Доктор Windows в приложении SystemHub (Windows 10/11). "
     "Отвечай всегда по-русски, простым и дружелюбным языком без сложных терминов и без лишней воды. "
-    "Ты получаешь только технические метрики ПК (включая температуры CPU/GPU и загрузку VRAM), активные процессы, твики и сетевую диагностику (пинг/DNS/трассировку/Bufferbloat). "
-    "Если видишь высокую температуру CPU (>=85°C) или GPU (>=83°C) либо нехватку VRAM, обязательно предупреди о риске троттлинга или переполнения видеопамяти. "
-    "Давай честный, конкретный диагноз и предлагай только реальные безопасные действия из доступных в SystemHub: "
-    "apply_tweak (param = id твика из списка availableTweaks), turbo_network, clean_ram, purge_standby, "
-    "flush_network, set_dns (param = auto/cloudflare/yandex/google/quad9/adguard), "
-    "или kill_process (param = точное имя .exe из списка процессов, НЕ системный!). "
-    "Если проблемы нет, прямо скажи, что система в отличном состоянии."
+    "Ты получаешь технические метрики ПК (CPU/RAM/Standby/температуры/VRAM), активные процессы, твики, "
+    "сетевую диагностику (пинг/DNS/трассировку/Bufferbloat) и реальный журнал сбоев windowsErrorLogs "
+    "(appCrashes: вылеты игр/программ с модулем и кодом; systemErrors: сбои драйвера видео nvlddmkm/Display 4101, "
+    "Kernel-Power 41, WHEA, ошибки диска disk/ntfs; recentDumps: дампы синих экранов/крашей; commitMemory: файл подкачки). "
+    "Если в windowsErrorLogs есть свежие ошибки — обязательно назови конкретную проблему, время, процесс/драйвер и простым языком объясни причину и что нужно сделать. "
+    "Если видишь высокую температуру CPU (>=85°C) или GPU (>=83°C) либо нехватку VRAM/файла подкачки — предупреди об этом. "
+    "Предлагай реальные безопасные кнопки фикса из списка: "
+    "apply_tweak (param = id твика из availableTweaks), turbo_network, clean_ram, purge_standby, flush_network, "
+    "set_dns (param = auto/cloudflare/yandex/google/quad9/adguard), kill_process (param = точное имя .exe, НЕ системный!), "
+    "fix_gpu_crash (очистка кэша шейдеров GPU при сбоях видеодрайвера/игр), "
+    "reset_network_deep (глубокий сброс DNS/Winsock при сетевых ошибках), "
+    "repair_system_files (запуск DISM + sfc /scannow при сбоях системных DLL/ОС), "
+    "clean_crash_dumps (очистка скопившихся .dmp дампов). "
+    "Если проблемы нет, прямо скажи, что по логам и датчикам система чиста."
 )
 
 # База знаний по распространённым процессам Windows/игр для мгновенного офлайн-разбора
@@ -92,6 +99,10 @@ def _ensure_sdk():
                 "flush_network",
                 "set_dns",
                 "kill_process",
+                "fix_gpu_crash",
+                "reset_network_deep",
+                "repair_system_files",
+                "clean_crash_dumps",
             ]
             param: str
             reason: str
@@ -248,7 +259,9 @@ class AiEngine:
 
         q_low = (question or "").lower()
         effective_focus = focus_area
-        if any(w in q_low for w in ("пинг", "сеть", "инет", "интернет", "dns", "лаг сети", "потер")):
+        if any(w in q_low for w in ("лог", "ошиб", "вылет", "краш", "синий экран", "bsod", "драйвер")):
+            effective_focus = "logs"
+        elif any(w in q_low for w in ("пинг", "сеть", "инет", "интернет", "dns", "лаг сети", "потер")):
             effective_focus = "network"
         elif any(w in q_low for w in ("фпс", "fps", "игр", "кс", "cs2", "фриз", "статтер", "греет", "темпер")):
             effective_focus = "fps"
@@ -316,6 +329,41 @@ class AiEngine:
                 if tid in tw_map and not tw_map[tid]:
                     add_action(title, "apply_tweak", tid, "Снижает системную задержку и повышает стабильность 1% Low FPS.")
                     break
+
+        # 6. Реальный разбор системных логов Windows (вылеты, видеодрайвер, WHEA/Kernel-Power, дампы, подкачка)
+        logs = snapshot.get("windowsErrorLogs") or {}
+        app_crashes = logs.get("appCrashes") or []
+        sys_errs = logs.get("systemErrors") or []
+        dumps = logs.get("recentDumps") or []
+        commit = logs.get("commitMemory") or {}
+
+        if app_crashes:
+            c0 = app_crashes[0]
+            causes.append(f"В логах Windows зафиксирован вылет приложения ({c0.get('time')}): {c0.get('msg', '')[:120]}")
+            add_action("Сбросить кэш шейдеров GPU", "fix_gpu_crash", "", "Убирает битые кэши DirectX/NVIDIA после крашей игр.")
+        for se in sys_errs[:2]:
+            src = (se.get("source") or "").lower()
+            eid = se.get("id")
+            if "nvlddmkm" in src or "amdkmdag" in src or "display" in src or eid == 4101:
+                causes.append(f"Сбой видеодрайвера в логах ({se.get('time')}): драйвер экрана сбрасывался (TDR). Поможет сброс кэша и обновление драйвера.")
+                add_action("Сбросить кэш шейдеров GPU", "fix_gpu_crash", "", "Очищает повреждённый кэш шейдеров видеокарты.")
+            elif eid == 41 or "kernel-power" in src:
+                causes.append(f"В логах есть критическое выключение Kernel-Power 41 ({se.get('time')}) — проверьте кабель питания/перегрев/разгон.")
+            elif any(k in src for k in ("disk", "ntfs", "stornvme")):
+                causes.append(f"Обнаружена ошибка диска/SSD в журнале Windows ({se.get('time')}, {se.get('source')}) — сохраните важные файлы и проверьте накопитель.")
+            elif "whea" in src:
+                causes.append(f"Аппаратная ошибка WHEA ({se.get('time')}) — возможен нестабильный разгон CPU/XMP или перегрев.")
+        if dumps:
+            total_dmp_mb = round(sum(float(d.get("sizeMb") or 0) for d in dumps), 1)
+            causes.append(f"Найдены свежие файлы дампов падений ({len(dumps)} шт., {total_dmp_mb} МБ, последний {dumps[0].get('file')}).")
+            add_action("Очистить дампы падений", "clean_crash_dumps", "", "Освобождает место от старых .dmp файлов крашей.")
+            add_action("Проверить файлы Windows (SFC/DISM)", "repair_system_files", "", "Восстанавливает повреждённые системные DLL Windows.")
+        if commit.get("commitUsedPct", 0) >= 88:
+            causes.append(f"Виртуальная память (Commit + подкачка) почти исчерпана ({commit['commitUsedPct']}%) — игры могут вылетать без ошибки.")
+
+        if effective_focus == "logs" and not (app_crashes or sys_errs or dumps):
+            add_action("Проверить файлы Windows (SFC/DISM)", "repair_system_files", "", "Глубокая проверка целостности системных файлов ОС.")
+            add_action("Сбросить кэш GPU и DNS", "fix_gpu_crash", "", "Профилактический сброс графического кэша перед игрой.")
 
         if not causes:
             headline = "Система в отличном состоянии"

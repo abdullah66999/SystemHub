@@ -54,6 +54,10 @@ contextBridge.exposeInMainWorld('systemHub', {
   aiDiagnose: (focus) => ipcRenderer.send('daemon:command', { action: 'ai_diagnose', focus }),
   aiChat: (message, history) => ipcRenderer.send('daemon:command', { action: 'ai_chat', message, history }),
   aiExplain: (kind, name, detail) => ipcRenderer.send('daemon:command', { action: 'ai_explain', kind, name, detail }),
+  fixGpuCrash: () => ipcRenderer.send('daemon:command', { action: 'fix_gpu_crash' }),
+  resetNetworkDeep: () => ipcRenderer.send('daemon:command', { action: 'reset_network_deep' }),
+  repairSystemFiles: () => ipcRenderer.send('daemon:command', { action: 'repair_system_files' }),
+  cleanCrashDumps: () => ipcRenderer.send('daemon:command', { action: 'clean_crash_dumps' }),
 
   avStatus: () => ipcRenderer.send('daemon:command', { action: 'av_status' }),
   avScanSystem: (mode = 'quick') => ipcRenderer.send('daemon:command', { action: 'av_scan_system', mode }),
