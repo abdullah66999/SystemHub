@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Sparkles, Send, CheckCircle2, AlertTriangle, Zap } from 'lucide-react';
+import { X, Sparkles, Send, CheckCircle2, AlertTriangle, Zap, Settings } from 'lucide-react';
 import { GlassTooltip } from './GlassTooltip.jsx';
 
 export function AiDrawer({
@@ -11,6 +11,7 @@ export function AiDrawer({
   onDiagnose,
   onSendChat,
   onRunAction,
+  onOpenSettings,
 }) {
   const [input, setInput] = useState('');
 
@@ -52,6 +53,17 @@ export function AiDrawer({
           </div>
 
           <div className="flex items-center gap-1">
+            {onOpenSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                aria-label="Настройки ИИ"
+                title="Настроить API-ключ / Ollama / Прокси"
+                className="w-8 h-8 rounded-full hover:bg-[var(--glass-subtle)] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] ios-spring cursor-pointer"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -135,7 +147,16 @@ export function AiDrawer({
               )}
               {msg.data && (
                 <>
-                  <div className="font-bold text-[13.5px]">{msg.data.headline}</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-bold text-[13.5px]">{msg.data.headline}</div>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
+                      msg.data.source === 'cloud'
+                        ? 'bg-[#007AFF]/14 text-[#007AFF]'
+                        : 'bg-[#34C759]/14 text-[#1e9e42] dark:text-[#4ade80]'
+                    }`}>
+                      {msg.data.source === 'cloud' ? 'Облако' : 'Локальный ИИ'}
+                    </span>
+                  </div>
                   <div className="leading-relaxed text-[var(--text-primary)]">{msg.data.summary}</div>
                   {msg.data.causes?.length > 0 && (
                     <ul className="list-disc pl-4 flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">

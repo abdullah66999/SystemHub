@@ -6,7 +6,12 @@
 
 import ctypes
 import json
+import os
+import re
+import shlex
+import shutil
 import subprocess
+import winreg
 
 BLOAT_CATALOG = [
     {"id": "Microsoft.Copilot", "name": "Copilot", "category": "ai", "desc": "Встроенный ИИ-помощник Microsoft в панели задач"},
@@ -122,3 +127,145 @@ def remove_appx_packages(package_ids: list) -> dict:
             "error": "Windows защитила пакет от удаления — попробуйте в Режиме Админа" if not admin_flag else "Не удалось удалить защищённый системный пакет",
         }
     return {"ok": True, "removed": actually_removed, "failed": failed}
+
+
+# Курируемый набор популярных и проверенных программ для быстрого старта через WinGet (в духе WinUtil)
+WINGET_CATALOG = [
+    {"id": "Valve.Steam", "name": "Steam", "category": "gaming", "desc": "Игровая платформа, мастерская и игры"},
+    {"id": "Discord.Discord", "name": "Discord", "category": "social", "desc": "Голосовой чат и сообщества для игр"},
+    {"id": "OBSProject.OBSStudio", "name": "OBS Studio", "category": "media", "desc": "Запись геймплея без просадок и стриминг"},
+    {"id": "7zip.7zip", "name": "7-Zip", "category": "tools", "desc": "Лёгкий быстрый архиватор без рекламы"},
+    {"id": "VideoLAN.VLC", "name": "VLC Media Player", "category": "media", "desc": "Всеядный видеоплеер без кодеков"},
+    {"id": "Google.Chrome", "name": "Google Chrome", "category": "browser", "desc": "Популярный быстрый браузер"},
+    {"id": "voidtools.Everything", "name": "Everything Search", "category": "tools", "desc": "Мгновенный поиск любого файла на ПК"},
+    {"id": "ShareX.ShareX", "name": "ShareX", "category": "tools", "desc": "Продвинутые скриншоты и запись GIF"},
+    {"id": "Microsoft.VisualStudioCode", "name": "VS Code", "category": "dev", "desc": "Редактор кода для разработчиков"},
+    {"id": "qBittorrent.qBittorrent", "name": "qBittorrent", "category": "tools", "desc": "Чистый торрент-клиент без рекламы"},
+]
+
+
+def list_installed_programs() -> list:
+    """Читает классические программы Windows из реестра Uninstall для чистого удаления."""
+    roots = [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ]
+    items = {}
+    for hive, sub_path in roots:
+        try:
+            with winreg.OpenKey(hive, sub_path, 0, winreg.KEY_READ) as root:
+                count = winreg.QueryInfoKey(root)[0]
+                for i in range(count):
+                    try:
+                        key_name = winreg.EnumKey(root, i)
+                        with winreg.OpenKey(root, key_name, 0, winreg.KEY_READ) as k:
+                            def _q(val_name, default=""):
+                                try:
+                                    v, _ = winreg.QueryValueEx(k, val_name)
+                                    return v
+                                except Exception:
+                                    return default
+
+                            if int(_q("SystemComponent", 0) or 0) == 1:
+                                continue
+                            name = str(_q("DisplayName", "")).strip()
+                            if not name or name.startswith("KB") and len(name) < 14:
+                                continue
+                            if _q("ParentKeyName"):
+                                continue
+                            uninst = str(_q("QuietUninstallString") or _q("UninstallString") or "").strip()
+                            if not uninst:
+                                continue
+                            pub = str(_q("Publisher", "")).strip()
+                            ver = str(_q("DisplayVersion", "")).strip()
+                            sz_kb = int(_q("EstimatedSize", 0) or 0)
+                            norm_key = name.lower()
+                            if norm_key not in items:
+                                items[norm_key] = {
+                                    "id": key_name,
+                                    "name": name,
+                                    "publisher": pub or "Сторонний издатель",
+                                    "version": ver,
+                                    "sizeMb": round(sz_kb / 1024, 1) if sz_kb > 0 else None,
+                                    "uninstallString": uninst,
+                                    "installLocation": str(_q("InstallLocation", "")).strip(),
+                                }
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+    res = list(items.values())
+    res.sort(key=lambda x: x["name"].lower())
+    return res
+
+
+def uninstall_program_and_clean(program: dict) -> dict:
+    """Запускает штатный деинсталлятор программы и затем находит/чистит остаточный кэш в AppData."""
+    uninst = str((program or {}).get("uninstallString") or "").strip()
+    name = str((program or {}).get("name") or "").strip()
+    if not uninst:
+        return {"ok": False, "error": "У программы не указана команда удаления"}
+
+    try:
+        # MsiExec-команды или прямые exe-деинсталляторы запускаем безопасно
+        proc = subprocess.Popen(uninst, shell=False if uninst.startswith('"') else True)
+        try:
+            proc.wait(timeout=180)
+        except subprocess.TimeoutExpired:
+            pass
+    except Exception:
+        try:
+            parts = shlex.split(uninst, posix=False)
+            p = subprocess.Popen(parts)
+            p.wait(timeout=180)
+        except Exception as e:
+            return {"ok": False, "error": f"Не удалось запустить деинсталлятор: {e}"}
+
+    # Ищем безопасные остаточные папки кэша в AppData только по точному чистому имени (минимум 4 символа)
+    cleaned_mb = 0.0
+    clean_token = re.sub(r"[^a-zA-Z0-9а-яА-Я _-]", "", name).strip()
+    if len(clean_token) >= 5 and clean_token.lower() not in ("microsoft", "windows", "python", "steam", "nvidia", "google", "systemhub", "devicehub"):
+        for env_k in ("LOCALAPPDATA", "APPDATA"):
+            base = os.environ.get(env_k, "")
+            if not base:
+                continue
+            cand = os.path.join(base, clean_token)
+            if os.path.isdir(cand):
+                try:
+                    b = sum(os.path.getsize(os.path.join(r, fn)) for r, _, fs in os.walk(cand) for fn in fs)
+                    shutil.rmtree(cand, ignore_errors=True)
+                    cleaned_mb += b / (1024 * 1024)
+                except Exception:
+                    pass
+    return {"ok": True, "name": name, "leftoversMb": round(cleaned_mb, 1)}
+
+
+def list_winget_catalog() -> dict:
+    has_winget = shutil.which("winget") is not None
+    return {"ok": True, "available": has_winget, "items": WINGET_CATALOG}
+
+
+def install_winget_app(pkg_id: str) -> dict:
+    clean_id = (pkg_id or "").strip()
+    if not clean_id or not any(x["id"] == clean_id for x in WINGET_CATALOG):
+        return {"ok": False, "error": "Неизвестный пакет каталога"}
+    if shutil.which("winget") is None:
+        return {"ok": False, "error": "WinGet не установлен в этой версии Windows (обновите App Installer в Microsoft Store)"}
+    try:
+        r = subprocess.run(
+            [
+                "winget", "install", "--id", clean_id, "-e", "--silent",
+                "--accept-package-agreements", "--accept-source-agreements",
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            errors="ignore",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=240,
+        )
+        if r.returncode == 0 or "already installed" in (r.stdout or "").lower() or "уже установлен" in (r.stdout or "").lower():
+            return {"ok": True, "id": clean_id}
+        return {"ok": False, "error": (r.stderr or r.stdout or f"Код ошибки WinGet {r.returncode}")[:200]}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}

@@ -5,6 +5,8 @@
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
+from ctypes import wintypes
 import os
 import shutil
 import time
@@ -304,3 +306,119 @@ def analyze_disk_space(drive: str = "C:") -> dict:
     for item in top:
         item["sharePct"] = round((item["sizeBytes"] / max_b) * 100)
     return {"ok": True, "drive": clean_drive, "items": top}
+
+
+def find_large_files(drive: str = "C:", min_mb: int = 300) -> dict:
+    """Находит самые тяжёлые пользовательские/игровые файлы (>= min_mb МБ) для быстрой разгрузки SSD."""
+    clean_drive = (drive or "C:").strip().rstrip("\\/")
+    if len(clean_drive) == 1:
+        clean_drive += ":"
+    root_dir = clean_drive + "\\"
+    if not os.path.isdir(root_dir):
+        return {"ok": False, "drive": clean_drive, "files": [], "error": "Диск не найден"}
+
+    min_bytes = max(50, int(min_mb)) * 1024 * 1024
+    skip_dirs = {
+        "windows", "winsxs", "$recycle.bin", "system volume information",
+        "recovery", "perflogs", "program files", "program files (x86)",
+        "programdata", "node_modules", ".git", "__pycache__",
+    }
+    scan_roots = []
+    user_home = os.path.expanduser("~")
+    if user_home.upper().startswith(clean_drive.upper()):
+        for sub in ("Downloads", "Desktop", "Documents", "Videos", "Music", r"AppData\Local\Temp"):
+            p = os.path.join(user_home, sub)
+            if os.path.isdir(p):
+                scan_roots.append(p)
+    try:
+        for e in os.scandir(root_dir):
+            if e.is_dir(follow_symlinks=False) and e.name.lower() not in skip_dirs and e.name.lower() != "users":
+                scan_roots.append(e.path)
+            elif e.is_file(follow_symlinks=False):
+                pass
+    except Exception:
+        pass
+
+    results = []
+    deadline = time.perf_counter() + 4.0
+
+    def _scan_dir(path_str: str, depth: int):
+        if time.perf_counter() > deadline or depth > 5:
+            return
+        try:
+            with os.scandir(path_str) as it:
+                for entry in it:
+                    if time.perf_counter() > deadline:
+                        return
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name.lower() not in skip_dirs:
+                                _scan_dir(entry.path, depth + 1)
+                        elif entry.is_file(follow_symlinks=False):
+                            sz = entry.stat(follow_symlinks=False).st_size
+                            if sz >= min_bytes:
+                                results.append({
+                                    "name": entry.name,
+                                    "path": entry.path,
+                                    "sizeMb": round(sz / (1024 * 1024), 1),
+                                    "sizeGb": round(sz / (1024 ** 3), 2),
+                                    "sizeBytes": sz,
+                                })
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+    for sr in scan_roots:
+        if time.perf_counter() > deadline:
+            break
+        _scan_dir(sr, 0)
+
+    # Убираем дубли путей, сортируем по размеру
+    seen = set()
+    uniq = []
+    for f in sorted(results, key=lambda x: x["sizeBytes"], reverse=True):
+        norm = os.path.normcase(f["path"])
+        if norm not in seen:
+            seen.add(norm)
+            uniq.append(f)
+    return {"ok": True, "drive": clean_drive, "minMb": min_mb, "files": uniq[:25]}
+
+
+def send_to_recycle_bin(target_path: str) -> dict:
+    """Безопасно перемещает файл в Корзину Windows через нативный SHFileOperationW (можно восстановить)."""
+    clean_p = os.path.abspath(str(target_path or "").strip())
+    if not clean_p or not os.path.exists(clean_p):
+        return {"ok": False, "error": "Файл не найден"}
+    # Жёсткая защита системных путей от случайного удаления
+    low = clean_p.lower()
+    if "\\windows\\" in low or "\\program files" in low or len(clean_p) <= 4:
+        return {"ok": False, "error": "Защищённый системный путь"}
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", wintypes.LPCWSTR),
+            ("pTo", wintypes.LPCWSTR),
+            ("fFlags", ctypes.c_uint16),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    FO_DELETE = 3
+    FOF_SILENT = 0x0004
+    FOF_NOCONFIRMATION = 0x0010
+    FOF_ALLOWUNDO = 0x0040
+    op = SHFILEOPSTRUCTW()
+    op.wFunc = FO_DELETE
+    op.pFrom = clean_p + "\0\0"
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT
+    try:
+        rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        if rc == 0 and not op.fAnyOperationsAborted:
+            return {"ok": True, "path": clean_p}
+        return {"ok": False, "error": f"Не удалось переместить в корзину (код {rc})"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}

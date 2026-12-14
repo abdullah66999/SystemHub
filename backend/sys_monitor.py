@@ -526,8 +526,83 @@ class SystemMonitor:
         self._cpu_cores_log = max(1, psutil.cpu_count(logical=True) or 1)
         self._prev_proc_cpu = {}
         self._prev_proc_ts = time.monotonic()
+        self._sig_cache = {}  # low_name -> (signed_bool_or_none, exe_path)
+        self._sig_inflight = set()
         # Первый холостой вызов для инициализации счётчиков CPU
         psutil.cpu_percent(interval=None)
+
+    @staticmethod
+    def _verify_file_authenticode(file_path: str):
+        """Нативная проверка цифровой подписи Windows Authenticode через wintrust.dll (~1-3 мс)."""
+        if not file_path or not os.path.isfile(file_path):
+            return None
+        try:
+            wintrust = ctypes.WinDLL("wintrust")
+        except Exception:
+            return None
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+        class WINTRUST_FILE_INFO(ctypes.Structure):
+            _fields_ = [("cbStruct", wintypes.DWORD), ("pcwszFilePath", wintypes.LPCWSTR), ("hFile", wintypes.HANDLE), ("pgKnownSubject", ctypes.POINTER(GUID))]
+
+        class WINTRUST_DATA(ctypes.Structure):
+            _fields_ = [
+                ("cbStruct", wintypes.DWORD),
+                ("pPolicyCallbackData", ctypes.c_void_p),
+                ("pSIPClientData", ctypes.c_void_p),
+                ("dwUIChoice", wintypes.DWORD),
+                ("fdwRevocationChecks", wintypes.DWORD),
+                ("dwUnionChoice", wintypes.DWORD),
+                ("pFile", ctypes.POINTER(WINTRUST_FILE_INFO)),
+                ("dwStateAction", wintypes.DWORD),
+                ("hWVTStateData", wintypes.HANDLE),
+                ("pwszURLReference", wintypes.LPCWSTR),
+                ("dwProvFlags", wintypes.DWORD),
+                ("dwUIContext", wintypes.DWORD),
+                ("pSignatureSettings", ctypes.c_void_p),
+            ]
+
+        import uuid
+        action_guid = GUID.from_buffer_copy(uuid.UUID("{00AAC56B-CD44-11d0-8CC2-00C04FC295EE}").bytes_le)
+        finfo = WINTRUST_FILE_INFO()
+        finfo.cbStruct = ctypes.sizeof(WINTRUST_FILE_INFO)
+        finfo.pcwszFilePath = file_path
+
+        wtd = WINTRUST_DATA()
+        wtd.cbStruct = ctypes.sizeof(WINTRUST_DATA)
+        wtd.dwUIChoice = 2  # WTD_UI_NONE
+        wtd.fdwRevocationChecks = 0  # WTD_REVOKE_NONE (без сетевого OCSP запроса)
+        wtd.dwUnionChoice = 1  # WTD_CHOICE_FILE
+        wtd.pFile = ctypes.pointer(finfo)
+        wtd.dwStateAction = 1  # WTD_STATEACTION_VERIFY
+        wtd.dwProvFlags = 0x00000010 | 0x00000200  # CACHE_ONLY_URL_RETRIEVAL
+
+        try:
+            wintrust.WinVerifyTrust.argtypes = [wintypes.HWND, ctypes.POINTER(GUID), ctypes.c_void_p]
+            wintrust.WinVerifyTrust.restype = ctypes.c_long
+            rc = wintrust.WinVerifyTrust(None, ctypes.byref(action_guid), ctypes.byref(wtd))
+            wtd.dwStateAction = 2  # WTD_STATEACTION_CLOSE
+            wintrust.WinVerifyTrust(None, ctypes.byref(action_guid), ctypes.byref(wtd))
+            return rc == 0
+        except Exception:
+            return None
+
+    def _inspect_signatures_bg(self, batch: list):
+        for low, pid in batch:
+            try:
+                exe_path = ""
+                try:
+                    exe_path = psutil.Process(int(pid)).exe() or ""
+                except Exception:
+                    pass
+                signed = self._verify_file_authenticode(exe_path) if exe_path else None
+                self._sig_cache[low] = (signed, exe_path)
+            except Exception:
+                self._sig_cache[low] = (None, "")
+            finally:
+                self._sig_inflight.discard(low)
 
     def snapshot_processes(self) -> list:
         return snapshot_all_processes()
@@ -650,11 +725,26 @@ class SystemMonitor:
         self._prev_proc_ts = now
 
         items = []
+        sig_todo = []
         for entry in grouped.values():
             entry["ramMb"] = round(entry["ramMb"], 1)
             entry["cpuPercent"] = round(min(100.0, entry["cpuPercent"]), 1)
             entry["count"] = len(entry["pids"])
+            low = entry["name"].lower()
+            cached = self._sig_cache.get(low)
+            if cached is not None:
+                entry["signed"] = cached[0]
+                entry["exePath"] = cached[1]
+            else:
+                entry["signed"] = None
+                entry["exePath"] = ""
+                if not entry["protected"] and low not in self._sig_inflight and len(sig_todo) < 12:
+                    self._sig_inflight.add(low)
+                    sig_todo.append((low, entry["pids"][0]))
             items.append(entry)
+
+        if sig_todo:
+            threading.Thread(target=self._inspect_signatures_bg, args=(sig_todo,), daemon=True).start()
 
         items.sort(key=lambda x: x["ramMb"], reverse=True)
         return items[:limit]

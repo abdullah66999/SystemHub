@@ -72,6 +72,11 @@ class GamingEngine:
         self._baseline_path = os.path.join(data_dir, "benchmark-baseline.json")
         self._baseline_loaded = False
         self._baseline_cache = None
+        self._affinity_backup = {}  # pid -> (orig_affinity_list, orig_ionice)
+        self._thermal_peak_cpu = None
+        self._thermal_peak_gpu = None
+        self._thermal_warn_count = 0
+        self._last_thermal_warn_ts = 0.0
 
     def get_timer_status(self) -> dict:
         if not self._ntdll:
@@ -108,9 +113,130 @@ class GamingEngine:
             try:
                 p = psutil.Process(pid)
                 p.nice(orig_nice)
+                try:
+                    p.ionice(psutil.IOPRIO_NORMAL)
+                except Exception:
+                    pass
             except Exception:
                 pass
         self._lowered_pids.clear()
+
+    def restore_game_optimizations(self):
+        for pid, (orig_aff, orig_io) in list(self._affinity_backup.items()):
+            try:
+                p = psutil.Process(pid)
+                if orig_aff:
+                    p.cpu_affinity(orig_aff)
+                if orig_io is not None:
+                    p.ionice(orig_io)
+            except Exception:
+                pass
+        self._affinity_backup.clear()
+
+    def _apply_game_anti_stutter(self, pid: int) -> bool:
+        """Отвязывает игру от Core 0 (прерывания ОС) и повышает I/O приоритет — работает на любых CPU."""
+        applied = False
+        try:
+            p = psutil.Process(pid)
+            if pid not in self._affinity_backup:
+                try:
+                    orig_aff = p.cpu_affinity()
+                except Exception:
+                    orig_aff = None
+                try:
+                    orig_io = p.ionice()
+                except Exception:
+                    orig_io = None
+                self._affinity_backup[pid] = (orig_aff, orig_io)
+            orig_aff, _ = self._affinity_backup[pid]
+            if orig_aff and len(orig_aff) >= 6:
+                target_cores = [c for c in orig_aff if c >= 2]
+                if len(target_cores) >= 4:
+                    p.cpu_affinity(target_cores)
+                    applied = True
+            try:
+                p.ionice(psutil.IOPRIO_HIGH)
+                applied = True
+            except Exception:
+                pass
+        except Exception:
+            pass
+        return applied
+
+    def apply_borderless_window(self, target_exe: str = None) -> dict:
+        """Превращает активное/запущенное окно игры в Borderless Fullscreen без чёрного экрана при Alt+Tab."""
+        user32 = getattr(ctypes, "windll", None) and ctypes.windll.user32
+        if not user32:
+            return {"ok": False, "error": "Win32 User32 недоступен"}
+
+        wanted_names = {target_exe.lower()} if target_exe else set(WATCHED_GAMES.keys())
+        matched = []
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def enum_cb(hwnd, _):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return True
+            try:
+                pname = psutil.Process(pid.value).name().lower()
+            except Exception:
+                return True
+            if pname in wanted_names:
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length > 0:
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    matched.append((hwnd, buf.value, pname))
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
+        if not matched:
+            return {"ok": False, "error": "Запустите поддерживаемую игру для перевода в Borderless"}
+
+        hwnd, title, _ = matched[0]
+        GWL_STYLE = -16
+        GWL_EXSTYLE = -20
+        WS_CAPTION = 0x00C00000
+        WS_THICKFRAME = 0x00040000
+        WS_MINIMIZEBOX = 0x00020000
+        WS_MAXIMIZEBOX = 0x00010000
+        WS_SYSMENU = 0x00080000
+        WS_EX_DLGMODALFRAME = 0x00000001
+        WS_EX_CLIENTEDGE = 0x00000200
+        WS_EX_STATICEDGE = 0x00020000
+
+        class RECT(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", RECT), ("rcWork", RECT), ("dwFlags", ctypes.c_ulong)]
+
+        try:
+            style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+            exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            new_style = style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
+            new_ex = exstyle & ~(WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE)
+            user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex)
+
+            mon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            user32.GetMonitorInfoW(mon, ctypes.byref(mi))
+            r = mi.rcMonitor
+            w = max(800, r.right - r.left)
+            h = max(600, r.bottom - r.top)
+            SWP_FRAMECHANGED = 0x0020
+            SWP_NOZORDER = 0x0004
+            SWP_SHOWWINDOW = 0x0040
+            user32.SetWindowPos(hwnd, 0, r.left, r.top, w, h, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW)
+            return {"ok": True, "title": title}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
     def _apply_bg_focus(self, snapshot: list = None):
         if snapshot is not None:
@@ -130,6 +256,10 @@ class GamingEngine:
                 if orig not in (psutil.IDLE_PRIORITY_CLASS, psutil.BELOW_NORMAL_PRIORITY_CLASS):
                     self._lowered_pids[pid] = orig
                     p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+                    try:
+                        p.ionice(psutil.IOPRIO_LOW)
+                    except Exception:
+                        pass
             except Exception:
                 continue
 
@@ -145,6 +275,10 @@ class GamingEngine:
         purge_standby_fn=None,
         game_focus_bg: bool = False,
         snapshot: list = None,
+        anti_stutter: bool = True,
+        cpu_temp=None,
+        gpu_temp=None,
+        thermal_alerts: bool = True,
     ):
         found_game = None
         found_pids = []
@@ -166,8 +300,25 @@ class GamingEngine:
 
         just_started = bool(found_game and found_game != self._last_game_name)
         priority_applied = False
+        affinity_applied = False
         freed_mb = None
         standby_auto_freed = 0
+        thermal_alert = None
+
+        if cpu_temp is not None:
+            self._thermal_peak_cpu = max(self._thermal_peak_cpu or 0, float(cpu_temp))
+        if gpu_temp is not None:
+            self._thermal_peak_gpu = max(self._thermal_peak_gpu or 0, float(gpu_temp))
+
+        if thermal_alerts and (time.monotonic() - self._last_thermal_warn_ts) > 180:
+            if cpu_temp is not None and float(cpu_temp) >= 89:
+                self._thermal_warn_count += 1
+                self._last_thermal_warn_ts = time.monotonic()
+                thermal_alert = f"Высокий нагрев CPU ({cpu_temp}°C) — возможен троттлинг!"
+            elif gpu_temp is not None and float(gpu_temp) >= 85:
+                self._thermal_warn_count += 1
+                self._last_thermal_warn_ts = time.monotonic()
+                thermal_alert = f"Горячая видеокарта ({gpu_temp}°C) — проверьте охлаждение!"
 
         if found_game and auto_boost:
             for pid in found_pids:
@@ -177,8 +328,13 @@ class GamingEngine:
                         p.nice(psutil.HIGH_PRIORITY_CLASS)
                         self._boosted_pids.add(pid)
                     priority_applied = True
+                    if anti_stutter:
+                        if self._apply_game_anti_stutter(pid):
+                            affinity_applied = True
                 except Exception:
                     pass
+            if not anti_stutter and self._affinity_backup:
+                self.restore_game_optimizations()
             if not self._timer_locked:
                 self.set_timer_05ms(True)
             if just_started and auto_clean_ram and clean_ram_fn:
@@ -205,6 +361,8 @@ class GamingEngine:
                 standby_auto_freed = pr.get("freedMb", 0)
         else:
             self._boosted_pids.clear()
+            if self._affinity_backup:
+                self.restore_game_optimizations()
             if self._lowered_pids:
                 self.restore_background_priorities()
             want_timer = bool(manual_timer)
@@ -220,9 +378,14 @@ class GamingEngine:
             "justStopped": bool(prev and not found_game and auto_boost),
             "prevGame": prev,
             "priorityApplied": priority_applied,
+            "affinityApplied": affinity_applied or bool(self._affinity_backup),
             "bgThrottledCount": len(self._lowered_pids),
             "freedMb": freed_mb,
             "standbyAutoFreedMb": standby_auto_freed,
+            "thermalPeakCpu": self._thermal_peak_cpu,
+            "thermalPeakGpu": self._thermal_peak_gpu,
+            "thermalWarnCount": self._thermal_warn_count,
+            "thermalAlert": thermal_alert,
             **timer_info,
         }
 

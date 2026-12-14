@@ -10,6 +10,7 @@ const {
   nativeImage,
   protocol,
   dialog,
+  shell,
 } = require('electron');
 
 function isCurrentProcessAdmin() {
@@ -68,6 +69,7 @@ const isRelaunch = process.argv.includes('--relaunch');
 let gotLock = false;
 
 let mainWindow = null;
+let hudWindow = null;
 let tray = null;
 let daemonProc = null;
 let isQuitting = false;
@@ -176,6 +178,50 @@ function showWindow() {
   sendDaemonCommand({ action: 'set_ui_visible', visible: true });
 }
 
+function syncHudWindow(cfg) {
+  const want = Boolean(cfg?.gamingHudOverlay);
+  if (!want) {
+    if (hudWindow && !hudWindow.isDestroyed()) {
+      const hw = hudWindow;
+      hudWindow = null;
+      hw.destroy();
+    }
+    return;
+  }
+  if (hudWindow && !hudWindow.isDestroyed()) return;
+  hudWindow = new BrowserWindow({
+    width: 356,
+    height: 48,
+    x: 18,
+    y: 18,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: false,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  hudWindow.setAlwaysOnTop(true, 'screen-saver');
+  const devUrl = process.env.VITE_DEV_URL;
+  hudWindow.loadURL(devUrl ? `${devUrl}#hud` : 'app://systemhub/index.html#hud');
+  hudWindow.webContents.once('did-finish-load', () => {
+    if (!hudWindow || hudWindow.isDestroyed()) return;
+    if (latestMetrics) hudWindow.webContents.send('hud:update', latestMetrics);
+    hudWindow.showInactive();
+  });
+  hudWindow.on('closed', () => {
+    hudWindow = null;
+  });
+}
+
 function hideWindowToTray() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   sendDaemonCommand({ action: 'stop_live_ping' });
@@ -239,9 +285,13 @@ function startPythonDaemon() {
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('daemon:metrics', msg);
           }
+          if (hudWindow && !hudWindow.isDestroyed()) {
+            hudWindow.webContents.send('hud:update', msg);
+          }
           updateTrayFromMetrics(msg);
         } else if (msg.type === 'config_updated') {
           latestConfig = msg;
+          syncHudWindow(msg.config);
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('daemon:config', msg);
           }
@@ -253,6 +303,10 @@ function startPythonDaemon() {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:tweaks', latestTweaks);
         } else if (msg.type === 'apps_list') {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:apps', msg.items || []);
+        } else if (msg.type === 'programs_list') {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:programs', msg);
+        } else if (msg.type === 'large_files') {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:large-files', msg);
         } else if (msg.type === 'ping_result') {
           latestPing = msg.items || [];
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('daemon:ping', latestPing);
@@ -410,6 +464,7 @@ function createWindow(startHiddenOverride = null) {
     backgroundColor: '#e9edf5',
     center: true,
     resizable: true,
+    maximizable: true,
     show: true,
     icon: fs.existsSync(APP_ICO_PATH) ? APP_ICO_PATH : APP_PNG_PATH,
     webPreferences: {
@@ -425,7 +480,17 @@ function createWindow(startHiddenOverride = null) {
 
   mainWindow.webContents.once('did-finish-load', () => {
     sendCachedSnapshot(mainWindow);
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('window:maximized', mainWindow.isMaximized());
+      mainWindow.focus();
+    }
+  });
+
+  mainWindow.on('maximize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('window:maximized', true);
+  });
+  mainWindow.on('unmaximize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('window:maximized', false);
   });
 
   mainWindow.on('minimize', () => {
@@ -458,6 +523,14 @@ ipcMain.on('app:get-settings', () => {
 
 ipcMain.on('app:set-settings', (_, patch) => {
   if (patch && typeof patch === 'object') saveAppSettings(patch);
+});
+
+ipcMain.on('fs:show-in-folder', (_, targetPath) => {
+  try {
+    if (targetPath && fs.existsSync(String(targetPath))) {
+      shell.showItemInFolder(String(targetPath));
+    }
+  } catch {}
 });
 
 ipcMain.handle('av:pick-target', async (_, kind) => {
@@ -532,6 +605,11 @@ ipcMain.on('app:relaunch-admin', () => {
 });
 
 ipcMain.on('window:minimize', () => mainWindow?.minimize());
+ipcMain.on('window:toggle-maximize', () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMaximized()) mainWindow.unmaximize();
+  else mainWindow.maximize();
+});
 ipcMain.on('window:hide', () => hideWindowToTray());
 
 app.on('second-instance', () => showWindow());
@@ -585,6 +663,9 @@ if (isRelaunch) {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (hudWindow && !hudWindow.isDestroyed()) {
+    try { hudWindow.destroy(); } catch {}
+  }
   if (tray) {
     try { tray.destroy(); } catch {}
   }

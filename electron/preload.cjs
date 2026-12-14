@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('systemHub', {
   cleanTemp: () => ipcRenderer.send('daemon:command', { action: 'clean_temp' }),
   gameBoost: () => ipcRenderer.send('daemon:command', { action: 'game_boost' }),
   saveBaseline: () => ipcRenderer.send('daemon:command', { action: 'save_baseline' }),
+  applyBorderless: () => ipcRenderer.send('daemon:command', { action: 'apply_borderless' }),
   killProcess: (name) => ipcRenderer.send('daemon:command', { action: 'kill_process', name }),
 
   refreshStartup: () => ipcRenderer.send('daemon:command', { action: 'refresh_startup' }),
@@ -45,6 +46,9 @@ contextBridge.exposeInMainWorld('systemHub', {
   scanJunk: () => ipcRenderer.send('daemon:command', { action: 'scan_junk' }),
   cleanJunk: (catIds) => ipcRenderer.send('daemon:command', { action: 'clean_junk', catIds }),
   analyzeDisk: (drive) => ipcRenderer.send('daemon:command', { action: 'analyze_disk', drive }),
+  findLargeFiles: (drive, minMb = 300) => ipcRenderer.send('daemon:command', { action: 'find_large_files', drive, minMb }),
+  recycleFile: (path) => ipcRenderer.send('daemon:command', { action: 'recycle_file', path }),
+  showInFolder: (path) => ipcRenderer.send('fs:show-in-folder', path),
 
   aiTest: (params) => ipcRenderer.send('daemon:command', { action: 'ai_test', ...params }),
   aiDiagnose: (focus) => ipcRenderer.send('daemon:command', { action: 'ai_diagnose', focus }),
@@ -76,6 +80,9 @@ contextBridge.exposeInMainWorld('systemHub', {
 
   refreshApps: () => ipcRenderer.send('daemon:command', { action: 'refresh_apps' }),
   removeApps: (packageIds) => ipcRenderer.send('daemon:command', { action: 'remove_apps', packageIds }),
+  listPrograms: () => ipcRenderer.send('daemon:command', { action: 'list_programs' }),
+  uninstallProgram: (program) => ipcRenderer.send('daemon:command', { action: 'uninstall_program', program }),
+  installWinget: (id) => ipcRenderer.send('daemon:command', { action: 'install_winget', id }),
 
   setConfig: (config, clientRev) => ipcRenderer.send('daemon:command', { action: 'set_config', config, clientRev }),
 
@@ -84,6 +91,7 @@ contextBridge.exposeInMainWorld('systemHub', {
   relaunchAdmin: () => ipcRenderer.send('app:relaunch-admin'),
 
   minimizeWindow: () => ipcRenderer.send('window:minimize'),
+  toggleMaximizeWindow: () => ipcRenderer.send('window:toggle-maximize'),
   hideToTray: () => ipcRenderer.send('window:hide'),
 
   onMetrics: makeListener('daemon:metrics'),
@@ -91,6 +99,8 @@ contextBridge.exposeInMainWorld('systemHub', {
   onStartupList: makeListener('daemon:startup'),
   onTweaksList: makeListener('daemon:tweaks'),
   onAppsList: makeListener('daemon:apps'),
+  onProgramsList: makeListener('daemon:programs'),
+  onLargeFiles: makeListener('daemon:large-files'),
   onPingResult: makeListener('daemon:ping'),
   onNetworkInfo: makeListener('daemon:network-info'),
   onDnsBenchmark: makeListener('daemon:dns-benchmark'),
@@ -116,4 +126,6 @@ contextBridge.exposeInMainWorld('systemHub', {
   onActionResult: makeListener('daemon:action-result'),
   onToast: makeListener('daemon:toast'),
   onAppSettings: makeListener('app:settings'),
+  onWindowMaximized: makeListener('window:maximized'),
+  onHudUpdate: makeListener('hud:update'),
 });

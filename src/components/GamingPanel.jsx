@@ -1,5 +1,5 @@
 import React from 'react';
-import { Gamepad2, Zap, Wifi, RefreshCw, Sparkles, Timer, ShieldAlert, Eye, X, Lock, Loader2 } from 'lucide-react';
+import { Gamepad2, Zap, Wifi, RefreshCw, Sparkles, Timer, ShieldAlert, Eye, X, Lock, Loader2, Maximize, Thermometer } from 'lucide-react';
 import { AppleSwitch } from './AppleSwitch.jsx';
 import { GlassTooltip } from './GlassTooltip.jsx';
 
@@ -17,6 +17,7 @@ export function GamingPanel({
   onApplyTweak,
   onPingServers,
   onCleanCaches,
+  onApplyBorderless,
   onKillProcess,
   onOpenAiDiag,
   onRelaunchAdmin,
@@ -128,6 +129,38 @@ export function GamingPanel({
               }
             />
             <AppleSwitch
+              checked={config.gameAntiStutter !== false}
+              onChange={(v) => onUpdateConfig({ gameAntiStutter: v })}
+              label={
+                <span className="inline-flex items-center gap-1.5">
+                  <span>Anti-Stutter: отвязка от Core 0 + High I/O</span>
+                  <GlassTooltip title="Как в SpecialK / System Informer" text="На многоядерных ПК отвязывает игру от первых потоков с прерываниями Windows и даёт высокий приоритет чтения с диска (откат при выходе)." compact />
+                </span>
+              }
+              sublabel={g.affinityApplied ? 'Активно для текущей игры' : 'Снижает микрофризы на любых ПК и ноутбуках'}
+            />
+            <AppleSwitch
+              checked={Boolean(config.gamingHudOverlay)}
+              onChange={(v) => onUpdateConfig({ gamingHudOverlay: v })}
+              label={
+                <span className="inline-flex items-center gap-1.5">
+                  <span>Мини-HUD виджет поверх экрана</span>
+                  <GlassTooltip title="Оверлей в стиле LiteMonitor / MangoHud" text="Показывает компактную перетаскиваемую плашку CPU/GPU/°C/RAM поверх окон. В выключенном состоянии занимает 0 МБ ОЗУ." compact />
+                </span>
+              }
+              sublabel="CPU%, GPU%, температуры °C и занятая ОЗУ поверх игр"
+            />
+            <AppleSwitch
+              checked={config.thermalAlerts !== false}
+              onChange={(v) => onUpdateConfig({ thermalAlerts: v })}
+              label="Контроль перегрева (88°C+)"
+              sublabel={
+                (g.thermalPeakCpu || g.thermalPeakGpu)
+                  ? `Пик сессии: CPU ${g.thermalPeakCpu ? Math.round(g.thermalPeakCpu) + '°C' : '—'} · GPU ${g.thermalPeakGpu ? Math.round(g.thermalPeakGpu) + '°C' : '—'}`
+                  : 'Предупреждает о риске теплового троттлинга на любых ПК'
+              }
+            />
+            <AppleSwitch
               checked={Boolean(config.manualTimer05ms)}
               onChange={(v) => onUpdateConfig({ manualTimer05ms: v })}
               label={
@@ -153,7 +186,16 @@ export function GamingPanel({
               />
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={onApplyBorderless}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[12px] font-medium ios-spring cursor-pointer"
+                title="Перевести запущенную игру в режим без рамки (убирает чёрный экран при Alt+Tab, как Magpie/Borderless Gaming)"
+              >
+                <Maximize className="w-3.5 h-3.5 text-[#007AFF]" />
+                Borderless Alt+Tab
+              </button>
               <button
                 type="button"
                 disabled={cleaningCache}

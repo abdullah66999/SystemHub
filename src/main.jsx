@@ -1,7 +1,13 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App.jsx';
+import { HudOverlayView } from './components/HudOverlayView.jsx';
 import './styles/index.css';
+
+const IS_HUD = typeof window !== 'undefined' && window.location.hash === '#hud';
+if (IS_HUD && typeof document !== 'undefined') {
+  document.documentElement.dataset.view = 'hud';
+}
 
 if (typeof HTMLInputElement !== 'undefined' && !('switch' in HTMLInputElement.prototype)) {
   import('input-switch-polyfill');
@@ -43,6 +49,6 @@ if (typeof document !== 'undefined') {
 
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
-    <App />
+    {IS_HUD ? <HudOverlayView /> : <App />}
   </React.StrictMode>
 );

@@ -28,10 +28,23 @@ CONFIG_PATH = os.path.join(DATA_DIR, "systemhub-config.json")
 from sys_monitor import SystemMonitor, PROTECTED_PROCESSES
 from startup_manager import list_startup_items, toggle_startup_item, delete_startup_item
 from tweaks_engine import TweaksEngine
-from appx_manager import list_bloat_apps, remove_appx_packages
+from appx_manager import (
+    list_bloat_apps,
+    remove_appx_packages,
+    list_installed_programs,
+    uninstall_program_and_clean,
+    list_winget_catalog,
+    install_winget_app,
+)
 from gaming_engine import GamingEngine
 from network_engine import NetworkEngine
-from disk_cleaner import scan_junk_categories, clean_junk_categories, analyze_disk_space
+from disk_cleaner import (
+    scan_junk_categories,
+    clean_junk_categories,
+    analyze_disk_space,
+    find_large_files,
+    send_to_recycle_bin,
+)
 from ai_engine import AiEngine
 from antivirus_engine import AntivirusEngine
 
@@ -43,16 +56,21 @@ DEFAULT_CONFIG = {
     "gameAutoCleanRam": True,
     "autoStandbyIslc": True,
     "gameFocusBg": False,
+    "gameAntiStutter": True,
+    "gamingHudOverlay": False,
+    "thermalAlerts": True,
     "manualTimer05ms": False,
     "wifiAntiScanOnGame": True,
     "antivirusGuard": False,
     "avDownloadGuard": False,
     "avClipperGuard": False,
     "customServers": [],
+    "aiProvider": "auto",
+    "aiBaseUrl": "",
     "geminiApiKey": "",
     "geminiRelayUrl": "",
     "geminiProxyUrl": "",
-    "geminiModel": "gemini-3.1-flash-lite-preview",
+    "geminiModel": "gemini-2.5-flash",
 }
 
 
@@ -174,7 +192,13 @@ class SystemHubDaemon:
             purge_standby_fn=self.monitor.purge_standby_list,
             game_focus_bg=bool(self.config.get("gameFocusBg", False)),
             snapshot=snap,
+            anti_stutter=bool(self.config.get("gameAntiStutter", True)),
+            cpu_temp=metrics.get("cpuTempC"),
+            gpu_temp=(metrics.get("gpu") or {}).get("tempC"),
+            thermal_alerts=bool(self.config.get("thermalAlerts", True)),
         )
+        if gaming_state.get("thermalAlert"):
+            self._send({"type": "toast", "body": gaming_state["thermalAlert"]})
         self.network.sync_wifi_game_guard(
             gaming_state.get("activeGame"),
             bool(self.config.get("wifiAntiScanOnGame", True)) and bool(self.config.get("gameAutoBoost")),
@@ -435,6 +459,14 @@ class SystemHubDaemon:
                 self._poll_trigger.set()
             self._run_bg(action, _bg)
 
+        elif action == "apply_borderless":
+            def _bg():
+                res = self.gaming.apply_borderless_window(cmd.get("exe"))
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": f"Borderless включён: {res.get('title', 'Игра')}"})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
+
         elif action == "save_baseline":
             m = self._last_metrics or self.monitor.get_metrics()
             g = self._last_gaming or self.gaming.get_timer_status()
@@ -491,6 +523,34 @@ class SystemHubDaemon:
                     self._send({"type": "toast", "body": f"Удалено приложений: {res.get('removed', 0)}"})
                 self._send({"type": "action_result", "action": action, **res})
                 self._send({"type": "apps_list", "items": list_bloat_apps()})
+            self._run_bg(action, _bg)
+
+        elif action == "list_programs":
+            def _bg():
+                items = list_installed_programs()
+                wg = list_winget_catalog()
+                self._send({"type": "programs_list", "items": items, "winget": wg})
+                self._send({"type": "action_result", "action": action, "ok": True})
+            self._run_bg(action, _bg)
+
+        elif action == "uninstall_program":
+            prog = cmd.get("program") or {}
+            def _bg():
+                res = uninstall_program_and_clean(prog)
+                if res.get("ok"):
+                    left_msg = f" · хвосты: −{res['leftoversMb']} МБ" if res.get("leftoversMb") else ""
+                    self._send({"type": "toast", "body": f"Удалено: {res.get('name', 'программа')}{left_msg}"})
+                self._send({"type": "action_result", "action": action, **res})
+                self._send({"type": "programs_list", "items": list_installed_programs(), "winget": list_winget_catalog()})
+            self._run_bg(action, _bg)
+
+        elif action == "install_winget":
+            pkg_id = cmd.get("id", "")
+            def _bg():
+                res = install_winget_app(pkg_id)
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": f"Установлено через WinGet: {pkg_id}"})
+                self._send({"type": "action_result", "action": action, **res})
             self._run_bg(action, _bg)
 
         elif action == "set_ui_visible":
@@ -674,16 +734,33 @@ class SystemHubDaemon:
                 self._send({"type": "action_result", "action": action, "ok": bool(res.get("ok"))})
             self._run_bg(action, _bg)
 
+        elif action == "find_large_files":
+            drive = cmd.get("drive", "C:")
+            min_mb = int(cmd.get("minMb", 300) or 300)
+            def _bg():
+                res = find_large_files(drive, min_mb=min_mb)
+                self._send({"type": "large_files", **res})
+                self._send({"type": "action_result", "action": action, "ok": bool(res.get("ok"))})
+            self._run_bg(action, _bg)
+
+        elif action == "recycle_file":
+            path_str = cmd.get("path", "")
+            def _bg():
+                res = send_to_recycle_bin(path_str)
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": "Файл перемещён в Корзину Windows"})
+                self._send({"type": "action_result", "action": action, "path": path_str, **res})
+            self._run_bg(action, _bg)
+
         elif action == "ai_test":
             def _bg():
-                res = self.ai.test_connection(
-                    cmd.get("apiKey", self.config.get("geminiApiKey", "")),
-                    cmd.get("relayUrl", self.config.get("geminiRelayUrl", "")),
-                    cmd.get("proxyUrl", self.config.get("geminiProxyUrl", "")),
-                    cmd.get("model", self.config.get("geminiModel", "")),
-                )
+                cfg = dict(self.config)
+                for src, dst in (("provider", "aiProvider"), ("baseUrl", "aiBaseUrl"), ("apiKey", "geminiApiKey"), ("relayUrl", "geminiRelayUrl"), ("proxyUrl", "geminiProxyUrl"), ("model", "geminiModel")):
+                    if src in cmd:
+                        cfg[dst] = cmd[src]
+                res = self.ai.test_connection(cfg)
                 if res.get("ok"):
-                    self._send({"type": "toast", "body": f"ИИ подключён ({res.get('model')})"})
+                    self._send({"type": "toast", "body": f"ИИ готов ({res.get('model')})"})
                 self._send({"type": "ai_test_result", **res})
             self._run_bg(action, _bg)
 

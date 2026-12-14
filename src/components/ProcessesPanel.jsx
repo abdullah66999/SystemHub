@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { Search, ArrowUpDown, XCircle, Shield, Sparkles } from 'lucide-react';
+import { Search, ArrowUpDown, XCircle, Shield, ShieldCheck, ShieldAlert, Sparkles } from 'lucide-react';
 import { ConfirmDialog } from './ConfirmDialog.jsx';
 import { GlassTooltip } from './GlassTooltip.jsx';
 
@@ -106,12 +106,21 @@ export function ProcessesPanel({ processes, onKillProcess, onAskAi }) {
               <tr key={p.name} className="border-b border-[var(--glass-border-outer)]/60 hover:bg-[var(--glass-subtle)] transition-colors">
                 <td className="px-4 py-2.5 font-medium">
                   <div className="flex items-center gap-2">
-                    <span className="truncate max-w-[230px]">{p.displayName}</span>
-                    {p.protected && (
+                    <span className="truncate max-w-[210px]">{p.displayName}</span>
+                    {p.protected ? (
                       <span title="Системный процесс защищён" className="text-[var(--text-tertiary)]">
                         <Shield className="w-3.5 h-3.5" />
                       </span>
-                    )}
+                    ) : p.signed === true ? (
+                      <span title={`Цифровая подпись проверена${p.exePath ? ` · ${p.exePath}` : ''}`} className="text-[#34C759]">
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                      </span>
+                    ) : p.signed === false ? (
+                      <span title={`Нет цифровой подписи${p.exePath ? ` · ${p.exePath}` : ''}`} className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[#FF9500]/14 text-[#c76a00] dark:text-[#fbbf24] text-[10px] font-semibold">
+                        <ShieldAlert className="w-3 h-3" />
+                        Без подписи
+                      </span>
+                    ) : null}
                   </div>
                 </td>
                 <td className="px-4 py-2.5 text-right font-semibold tabular-nums" data-value={p.ramMb}>

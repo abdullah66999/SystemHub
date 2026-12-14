@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { HardDrive, Trash2, RefreshCw, FolderOpen, Gamepad2, CheckSquare, Square, ShieldAlert } from 'lucide-react';
+import { HardDrive, Trash2, RefreshCw, FolderOpen, Gamepad2, CheckSquare, Square, ShieldAlert, FileArchive, ExternalLink } from 'lucide-react';
 import { GlassTooltip } from './GlassTooltip.jsx';
 import { ConfirmDialog } from './ConfirmDialog.jsx';
 
@@ -13,19 +13,26 @@ export function DiskPanel({
   metrics,
   junkItems,
   diskAnalysis,
+  largeFiles,
   scanningJunk,
   cleaningJunk,
   analyzingDisk,
+  scanningLargeFiles,
   isAdmin,
   onScanJunk,
   onCleanJunk,
   onAnalyzeDisk,
+  onFindLargeFiles,
+  onRecycleFile,
+  onShowInFolder,
   onRelaunchAdmin,
 }) {
   const disks = metrics?.disks || [];
   const [drive, setDrive] = useState('C:');
+  const [analyzerMode, setAnalyzerMode] = useState('folders');
   const [selected, setSelected] = useState(['gpu_shaders', 'steam_cache', 'win_temp']);
   const [confirmClean, setConfirmClean] = useState(false);
+  const [recycleTarget, setRecycleTarget] = useState(null);
   const didInitScan = useRef(false);
 
   useEffect(() => {
@@ -150,7 +157,27 @@ export function DiskPanel({
             />
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="inline-flex items-center gap-0.5 p-1 rounded-full liquid-pill">
+              {[
+                { id: 'folders', label: 'Крупные папки' },
+                { id: 'files', label: 'Файлы >300 МБ' },
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setAnalyzerMode(m.id)}
+                  className={`px-3 py-1 rounded-full text-[11.5px] font-semibold ios-spring cursor-pointer ${
+                    analyzerMode === m.id
+                      ? 'bg-[var(--text-primary)] text-[var(--bg-base)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
             <select
               value={drive}
               onChange={(e) => setDrive(e.target.value)}
@@ -166,48 +193,93 @@ export function DiskPanel({
 
             <button
               type="button"
-              disabled={analyzingDisk}
-              onClick={() => onAnalyzeDisk(drive)}
+              disabled={analyzerMode === 'folders' ? analyzingDisk : scanningLargeFiles}
+              onClick={() => (analyzerMode === 'folders' ? onAnalyzeDisk(drive) : onFindLargeFiles?.(drive))}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[var(--text-primary)] text-[var(--bg-base)] text-[12px] font-semibold ios-spring cursor-pointer disabled:opacity-60"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${analyzingDisk ? 'animate-spin' : ''}`} />
-              {analyzingDisk ? 'Анализ…' : 'Сканировать диск'}
+              <RefreshCw className={`w-3.5 h-3.5 ${(analyzerMode === 'folders' ? analyzingDisk : scanningLargeFiles) ? 'animate-spin' : ''}`} />
+              {(analyzerMode === 'folders' ? analyzingDisk : scanningLargeFiles) ? 'Анализ…' : 'Сканировать'}
             </button>
           </div>
         </div>
 
-        {!diskAnalysis ? (
+        {analyzerMode === 'folders' ? (
+          !diskAnalysis ? (
+            <div className="rounded-2xl bg-[var(--glass-subtle)] px-4 py-8 text-center text-[12.5px] text-[var(--text-secondary)]">
+              Выберите диск и нажмите «Сканировать», чтобы увидеть топ самых крупных папок и игр
+            </div>
+          ) : diskAnalysis.ok === false ? (
+            <div className="rounded-2xl bg-[#FF3B30]/12 px-4 py-3 text-[12.5px] text-[#FF3B30]">
+              {diskAnalysis.error || 'Не удалось проанализировать диск'}
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {(diskAnalysis.items || []).map((item) => (
+                <div key={item.path} className="rounded-2xl bg-[var(--glass-subtle)] px-4 py-2.5 flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[13px]">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {item.kind === 'game' ? (
+                        <Gamepad2 className="w-4 h-4 text-[#34C759] shrink-0" />
+                      ) : (
+                        <FolderOpen className="w-4 h-4 text-[#007AFF] shrink-0" />
+                      )}
+                      <span className="font-semibold truncate">{item.label}</span>
+                      <span className="text-[11px] text-[var(--text-tertiary)] truncate hidden sm:inline">{item.path}</span>
+                    </div>
+                    <span className="font-bold tabular-nums shrink-0">{item.sizeGb} ГБ</span>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-[var(--glass-hover)] overflow-hidden">
+                    <div
+                      className="h-full rounded-full transition-all duration-300"
+                      style={{
+                        width: `${Math.max(3, item.sharePct || 0)}%`,
+                        background: item.kind === 'game' ? '#34C759' : item.kind === 'system' ? '#AF52DE' : '#007AFF',
+                      }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )
+        ) : !largeFiles ? (
           <div className="rounded-2xl bg-[var(--glass-subtle)] px-4 py-8 text-center text-[12.5px] text-[var(--text-secondary)]">
-            Выберите диск и нажмите «Сканировать диск», чтобы увидеть топ самых крупных папок и игр
+            Нажмите «Сканировать», чтобы найти забытые гигантские файлы (&gt; 300 МБ: записи OBS, ISO, архивы) на диске {drive}
           </div>
-        ) : diskAnalysis.ok === false ? (
-          <div className="rounded-2xl bg-[#FF3B30]/12 px-4 py-3 text-[12.5px] text-[#FF3B30]">
-            {diskAnalysis.error || 'Не удалось проанализировать диск'}
+        ) : (largeFiles.files || []).length === 0 ? (
+          <div className="rounded-2xl bg-[#34C759]/10 px-4 py-6 text-center text-[12.5px] text-[#1e9e42] dark:text-[#4ade80]">
+            Крупных пользовательских файлов больше 300 МБ на диске {largeFiles.drive} не найдено.
           </div>
         ) : (
           <div className="flex flex-col gap-2">
-            {(diskAnalysis.items || []).map((item) => (
-              <div key={item.path} className="rounded-2xl bg-[var(--glass-subtle)] px-4 py-2.5 flex flex-col gap-1.5">
-                <div className="flex items-center justify-between gap-2 text-[13px]">
-                  <div className="flex items-center gap-2 min-w-0">
-                    {item.kind === 'game' ? (
-                      <Gamepad2 className="w-4 h-4 text-[#34C759] shrink-0" />
-                    ) : (
-                      <FolderOpen className="w-4 h-4 text-[#007AFF] shrink-0" />
-                    )}
-                    <span className="font-semibold truncate">{item.label}</span>
-                    <span className="text-[11px] text-[var(--text-tertiary)] truncate hidden sm:inline">{item.path}</span>
+            {(largeFiles.files || []).map((f) => (
+              <div key={f.path} className="rounded-2xl bg-[var(--glass-subtle)] px-4 py-2.5 flex items-center justify-between gap-3">
+                <div className="min-w-0 flex items-center gap-2.5">
+                  <FileArchive className="w-4 h-4 text-[#FF9500] shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-semibold truncate">{f.name}</div>
+                    <div className="text-[11px] text-[var(--text-tertiary)] truncate">{f.path}</div>
                   </div>
-                  <span className="font-bold tabular-nums shrink-0">{item.sizeGb} ГБ</span>
                 </div>
-                <div className="w-full h-1.5 rounded-full bg-[var(--glass-hover)] overflow-hidden">
-                  <div
-                    className="h-full rounded-full transition-all duration-300"
-                    style={{
-                      width: `${Math.max(3, item.sharePct || 0)}%`,
-                      background: item.kind === 'game' ? '#34C759' : item.kind === 'system' ? '#AF52DE' : '#007AFF',
-                    }}
-                  />
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-[12.5px] font-bold tabular-nums">
+                    {f.sizeMb >= 1024 ? `${f.sizeGb} ГБ` : `${f.sizeMb} МБ`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onShowInFolder?.(f.path)}
+                    title="Показать в папке"
+                    className="p-1.5 rounded-full liquid-pill hover:bg-[var(--glass-hover)] text-[var(--text-secondary)] hover:text-[#007AFF] ios-spring cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRecycleTarget(f)}
+                    title="Переместить в Корзину"
+                    className="p-1.5 rounded-full liquid-pill hover:bg-[#FF3B30]/15 text-[var(--text-secondary)] hover:text-[#FF3B30] ios-spring cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               </div>
             ))}
@@ -226,6 +298,20 @@ export function DiskPanel({
           onCleanJunk(selected);
         }}
         onCancel={() => setConfirmClean(false)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(recycleTarget)}
+        title="Переместить файл в Корзину?"
+        message={recycleTarget ? `Файл «${recycleTarget.name}» (${recycleTarget.sizeMb >= 1024 ? `${recycleTarget.sizeGb} ГБ` : `${recycleTarget.sizeMb} МБ`}) отправится в Корзину Windows — при желании его можно восстановить.` : ''}
+        confirmLabel="В Корзину"
+        danger
+        onConfirm={() => {
+          const target = recycleTarget;
+          setRecycleTarget(null);
+          if (target) onRecycleFile?.(target.path);
+        }}
+        onCancel={() => setRecycleTarget(null)}
       />
     </div>
   );

@@ -9,6 +9,8 @@ import {
   PackageMinus,
   Settings,
   Minus,
+  Maximize2,
+  Minimize2,
   X,
   ShieldCheck,
   ShieldAlert,
@@ -62,6 +64,11 @@ export default function App() {
   const [appsLoaded, setAppsLoaded] = useState(false);
   const [refreshingApps, setRefreshingApps] = useState(false);
   const [removingApps, setRemovingApps] = useState(false);
+  const [programs, setPrograms] = useState([]);
+  const [programsLoaded, setProgramsLoaded] = useState(false);
+  const [loadingPrograms, setLoadingPrograms] = useState(false);
+  const [wingetCatalog, setWingetCatalog] = useState({ available: true, items: [] });
+  const [installingWingetId, setInstallingWingetId] = useState(null);
 
   const [networkInfo, setNetworkInfo] = useState(null);
   const [networkProcesses, setNetworkProcesses] = useState([]);
@@ -80,6 +87,8 @@ export default function App() {
   const [cleaningJunk, setCleaningJunk] = useState(false);
   const [diskAnalysis, setDiskAnalysis] = useState(null);
   const [analyzingDisk, setAnalyzingDisk] = useState(false);
+  const [largeFiles, setLargeFiles] = useState(null);
+  const [scanningLargeFiles, setScanningLargeFiles] = useState(false);
 
   const [avStatus, setAvStatus] = useState(null);
   const [avScanResult, setAvScanResult] = useState(null);
@@ -103,6 +112,9 @@ export default function App() {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiMessages, setAiMessages] = useState([]);
   const [aiExplain, setAiExplain] = useState(null);
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState(null);
+  const [isMaximized, setIsMaximized] = useState(false);
 
   const [config, setConfig] = useState({
     pollIntervalSec: 2,
@@ -112,16 +124,21 @@ export default function App() {
     gameAutoCleanRam: true,
     autoStandbyIslc: true,
     gameFocusBg: false,
+    gameAntiStutter: true,
+    gamingHudOverlay: false,
+    thermalAlerts: true,
     manualTimer05ms: false,
     wifiAntiScanOnGame: true,
     antivirusGuard: false,
     avDownloadGuard: false,
     avClipperGuard: false,
     customServers: [],
+    aiProvider: 'auto',
+    aiBaseUrl: '',
     geminiApiKey: '',
     geminiRelayUrl: '',
     geminiProxyUrl: '',
-    geminiModel: 'gemini-3.1-flash-lite-preview',
+    geminiModel: 'gemini-2.5-flash',
   });
   const [appSettings, setAppSettings] = useState({ autoLaunch: false, startMinimized: false });
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -239,6 +256,12 @@ export default function App() {
       if (res?.action === 'scan_junk') setScanningJunk(false);
       if (res?.action === 'clean_junk') setCleaningJunk(false);
       if (res?.action === 'analyze_disk') setAnalyzingDisk(false);
+      if (res?.action === 'find_large_files') setScanningLargeFiles(false);
+      if (res?.action === 'recycle_file' && res?.ok && res?.path) {
+        setLargeFiles((prev) => prev ? { ...prev, files: (prev.files || []).filter((f) => f.path !== res.path) } : prev);
+      }
+      if (res?.action === 'list_programs') setLoadingPrograms(false);
+      if (res?.action === 'install_winget') setInstallingWingetId(null);
       if (res?.action === 'ping_servers') setPinging(false);
       if (res?.action === 'benchmark_dns') setBenchmarkingDns(false);
       if (res?.action === 'run_traceroute') setTracerouting(false);
@@ -255,6 +278,11 @@ export default function App() {
       if (res?.ok === false && res?.error) showToast(res.error);
     });
     const u7 = api.onAppSettings((s) => s && setAppSettings((p) => ({ ...p, ...s })));
+    const uMax = api.onWindowMaximized?.((val) => setIsMaximized(Boolean(val)));
+    const uAiTest = api.onAiTest?.((res) => {
+      setAiTesting(false);
+      setAiTestResult(res || null);
+    });
     const u8 = api.onPingResult?.((items) => {
       setPingResults(items || []);
       setPinging(false);
@@ -285,6 +313,16 @@ export default function App() {
     const u15 = api.onDiskAnalysis?.((result) => {
       setDiskAnalysis(result || null);
       setAnalyzingDisk(false);
+    });
+    const uLarge = api.onLargeFiles?.((result) => {
+      setLargeFiles(result || null);
+      setScanningLargeFiles(false);
+    });
+    const uProgs = api.onProgramsList?.((data) => {
+      setPrograms(data?.items || []);
+      if (data?.winget) setWingetCatalog(data.winget);
+      setProgramsLoaded(true);
+      setLoadingPrograms(false);
     });
     const u17 = api.onAiResponse?.((res) => {
       setAiLoading(false);
@@ -340,7 +378,7 @@ export default function App() {
     api.requestAppSettings();
 
     return () => {
-      [u1, u1c, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u17, u18, u19, u20, u21, u22, u23, u24, u25, u26, u27, u28, u29].forEach((fn) => fn?.());
+      [u1, u1c, u2, u3, u4, u5, u6, u7, uMax, uAiTest, u8, u9, u10, u11, u12, u13, u14, u15, uLarge, uProgs, u17, u18, u19, u20, u21, u22, u23, u24, u25, u26, u27, u28, u29].forEach((fn) => fn?.());
     };
   }, [showToast]);
 
@@ -531,14 +569,25 @@ export default function App() {
           <button
             onClick={() => window.systemHub?.minimizeWindow()}
             aria-label="Свернуть"
+            title="Свернуть"
             className="w-8 h-8 rounded-full hover:bg-[var(--glass-subtle)] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] ios-spring cursor-pointer"
           >
             <Minus className="w-4 h-4" />
           </button>
 
           <button
+            onClick={() => window.systemHub?.toggleMaximizeWindow?.()}
+            aria-label={isMaximized ? 'Восстановить окно' : 'Развернуть на весь экран'}
+            title={isMaximized ? 'Восстановить окно' : 'На весь экран'}
+            className="w-8 h-8 rounded-full hover:bg-[var(--glass-subtle)] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] ios-spring cursor-pointer"
+          >
+            {isMaximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          </button>
+
+          <button
             onClick={() => window.systemHub?.hideToTray()}
             aria-label="Скрыть в трей"
+            title="Скрыть в трей"
             className="w-8 h-8 rounded-full hover:bg-[#FF3B30]/15 flex items-center justify-center text-[var(--text-secondary)] hover:text-[#FF3B30] ios-spring cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -661,6 +710,7 @@ export default function App() {
                 setCleaningCache(true);
                 window.systemHub?.cleanGameCaches?.();
               }}
+              onApplyBorderless={() => window.systemHub?.applyBorderless?.()}
               onKillProcess={(name) => window.systemHub?.killProcess(name)}
               onOpenAiDiag={() => handleDiagnoseAi('fps')}
               onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
@@ -737,9 +787,11 @@ export default function App() {
               metrics={metrics}
               junkItems={junkItems}
               diskAnalysis={diskAnalysis}
+              largeFiles={largeFiles}
               scanningJunk={scanningJunk}
               cleaningJunk={cleaningJunk}
               analyzingDisk={analyzingDisk}
+              scanningLargeFiles={scanningLargeFiles}
               isAdmin={isAdmin}
               onScanJunk={() => {
                 setScanningJunk(true);
@@ -753,6 +805,12 @@ export default function App() {
                 setAnalyzingDisk(true);
                 window.systemHub?.analyzeDisk?.(drive);
               }}
+              onFindLargeFiles={(drive) => {
+                setScanningLargeFiles(true);
+                window.systemHub?.findLargeFiles?.(drive, 300);
+              }}
+              onRecycleFile={(filePath) => window.systemHub?.recycleFile?.(filePath)}
+              onShowInFolder={(filePath) => window.systemHub?.showInFolder?.(filePath)}
               onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
             />
           )}
@@ -906,6 +964,11 @@ export default function App() {
               loaded={appsLoaded}
               refreshing={refreshingApps}
               removing={removingApps}
+              programs={programs}
+              programsLoaded={programsLoaded}
+              loadingPrograms={loadingPrograms}
+              wingetCatalog={wingetCatalog}
+              installingWingetId={installingWingetId}
               isAdmin={isAdmin}
               onRefresh={() => {
                 setRefreshingApps(true);
@@ -914,6 +977,15 @@ export default function App() {
               onRemoveApps={(ids) => {
                 setRemovingApps(true);
                 window.systemHub?.removeApps(ids);
+              }}
+              onRefreshPrograms={() => {
+                setLoadingPrograms(true);
+                window.systemHub?.listPrograms?.();
+              }}
+              onUninstallProgram={(prog) => window.systemHub?.uninstallProgram?.(prog)}
+              onInstallWinget={(pkgId) => {
+                setInstallingWingetId(pkgId);
+                window.systemHub?.installWinget?.(pkgId);
               }}
               onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}
             />
@@ -930,6 +1002,10 @@ export default function App() {
         onDiagnose={handleDiagnoseAi}
         onSendChat={handleSendAiChat}
         onRunAction={handleRunAiAction}
+        onOpenSettings={() => {
+          setAiOpen(false);
+          setSettingsOpen(true);
+        }}
       />
 
       <SettingsModal
@@ -940,6 +1016,13 @@ export default function App() {
         onThemeChange={handleThemeChange}
         config={config}
         appSettings={appSettings}
+        aiTestResult={aiTestResult}
+        aiTesting={aiTesting}
+        onTestAi={(params) => {
+          setAiTesting(true);
+          setAiTestResult(null);
+          window.systemHub?.aiTest?.(params);
+        }}
         onUpdateConfig={handleUpdateConfig}
         onSetAppSettings={(patch) => {
           setAppSettings((p) => ({ ...p, ...patch }));
