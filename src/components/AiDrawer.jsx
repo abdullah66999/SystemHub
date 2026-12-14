@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Sparkles, Send, CheckCircle2, AlertTriangle, Zap, Settings } from 'lucide-react';
+import { X, Sparkles, Send, CheckCircle2, AlertTriangle, Zap } from 'lucide-react';
 import { GlassTooltip } from './GlassTooltip.jsx';
 
 export function AiDrawer({
@@ -11,7 +11,6 @@ export function AiDrawer({
   onDiagnose,
   onSendChat,
   onRunAction,
-  onOpenSettings,
 }) {
   const [input, setInput] = useState('');
 
@@ -53,17 +52,6 @@ export function AiDrawer({
           </div>
 
           <div className="flex items-center gap-1">
-            {onOpenSettings && (
-              <button
-                type="button"
-                onClick={onOpenSettings}
-                aria-label="Настройки ИИ"
-                title="Настроить API-ключ / Ollama / Прокси"
-                className="w-8 h-8 rounded-full hover:bg-[var(--glass-subtle)] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] ios-spring cursor-pointer"
-              >
-                <Settings className="w-4 h-4" />
-              </button>
-            )}
             <button
               type="button"
               onClick={onClose}

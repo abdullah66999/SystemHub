@@ -112,8 +112,6 @@ export default function App() {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiMessages, setAiMessages] = useState([]);
   const [aiExplain, setAiExplain] = useState(null);
-  const [aiTesting, setAiTesting] = useState(false);
-  const [aiTestResult, setAiTestResult] = useState(null);
   const [isMaximized, setIsMaximized] = useState(false);
 
   const [config, setConfig] = useState({
@@ -279,10 +277,6 @@ export default function App() {
     });
     const u7 = api.onAppSettings((s) => s && setAppSettings((p) => ({ ...p, ...s })));
     const uMax = api.onWindowMaximized?.((val) => setIsMaximized(Boolean(val)));
-    const uAiTest = api.onAiTest?.((res) => {
-      setAiTesting(false);
-      setAiTestResult(res || null);
-    });
     const u8 = api.onPingResult?.((items) => {
       setPingResults(items || []);
       setPinging(false);
@@ -378,7 +372,7 @@ export default function App() {
     api.requestAppSettings();
 
     return () => {
-      [u1, u1c, u2, u3, u4, u5, u6, u7, uMax, uAiTest, u8, u9, u10, u11, u12, u13, u14, u15, uLarge, uProgs, u17, u18, u19, u20, u21, u22, u23, u24, u25, u26, u27, u28, u29].forEach((fn) => fn?.());
+      [u1, u1c, u2, u3, u4, u5, u6, u7, uMax, u8, u9, u10, u11, u12, u13, u14, u15, uLarge, uProgs, u17, u18, u19, u20, u21, u22, u23, u24, u25, u26, u27, u28, u29].forEach((fn) => fn?.());
     };
   }, [showToast]);
 
@@ -1011,10 +1005,6 @@ export default function App() {
         onDiagnose={handleDiagnoseAi}
         onSendChat={handleSendAiChat}
         onRunAction={handleRunAiAction}
-        onOpenSettings={() => {
-          setAiOpen(false);
-          setSettingsOpen(true);
-        }}
       />
 
       <SettingsModal
@@ -1025,13 +1015,6 @@ export default function App() {
         onThemeChange={handleThemeChange}
         config={config}
         appSettings={appSettings}
-        aiTestResult={aiTestResult}
-        aiTesting={aiTesting}
-        onTestAi={(params) => {
-          setAiTesting(true);
-          setAiTestResult(null);
-          window.systemHub?.aiTest?.(params);
-        }}
         onUpdateConfig={handleUpdateConfig}
         onSetAppSettings={(patch) => {
           setAppSettings((p) => ({ ...p, ...patch }));
