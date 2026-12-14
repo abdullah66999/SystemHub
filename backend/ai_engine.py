@@ -135,6 +135,7 @@ def _ensure_sdk():
 
 class AiEngine:
     DEFAULT_MODEL = "gemini-2.5-flash"
+    DEFAULT_RELAY_URL = "https://systemhub-gemini-relay.vercel.app"
     FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-3.1-flash-lite-preview", "gemini-flash-latest")
 
     @staticmethod
@@ -460,12 +461,40 @@ class AiEngine:
             return True
         if prov == "openai":
             return bool((cfg.get("geminiApiKey") or "").strip() and (cfg.get("aiBaseUrl") or "").strip())
+        if prov == "auto":
+            return True
         return bool((cfg.get("geminiApiKey") or "").strip() or (cfg.get("geminiRelayUrl") or "").strip())
+
+    def _run_gemini_with_fallback(self, cfg: dict, fn):
+        """Запускает вызов Gemini; при пустом релее в режиме auto или региональном блоке 403 автоматически идёт через встроенный Vercel-релей."""
+        prov = (cfg.get("aiProvider") or "auto").lower()
+        api_key = (cfg.get("geminiApiKey") or "").strip()
+        relay_url = (cfg.get("geminiRelayUrl") or "").strip()
+        proxy_url = (cfg.get("geminiProxyUrl") or "").strip()
+
+        # В режиме auto без прокси сразу используем встроенный Vercel-релей, чтобы не терять время на 403
+        if prov == "auto" and not relay_url and not proxy_url:
+            relay_url = self.DEFAULT_RELAY_URL
+
+        try:
+            client = self._build_gemini_client(api_key, relay_url, proxy_url)
+            return fn(client)
+        except Exception as e:
+            low = str(e).lower()
+            # Если выбран gemini напрямую без релея/прокси и регион заблокирован (403) — переключаемся на встроенный релей
+            if not relay_url and not proxy_url and ("location" in low or "supported" in low or "403" in low):
+                client = self._build_gemini_client(api_key, self.DEFAULT_RELAY_URL, "")
+                return fn(client)
+            # Если локальный сохранённый ключ устарел (401), в auto-режиме пробуем серверный ключ релея
+            if prov == "auto" and api_key and ("401" in low or "api_key" in low or "invalid" in low or "permission_denied" in low):
+                eff_relay = relay_url or self.DEFAULT_RELAY_URL
+                client = self._build_gemini_client("", eff_relay, "" if eff_relay else proxy_url)
+                return fn(client)
+            raise
 
     def _run_cloud_json(self, cfg: dict, prompt: str, schema_cls) -> dict:
         prov = (cfg.get("aiProvider") or "auto").lower()
         api_key = cfg.get("geminiApiKey", "")
-        relay_url = cfg.get("geminiRelayUrl", "")
         proxy_url = cfg.get("geminiProxyUrl", "")
         base_url = cfg.get("aiBaseUrl", "")
         model = (cfg.get("geminiModel") or self.DEFAULT_MODEL).strip()
@@ -479,16 +508,18 @@ class AiEngine:
             return parsed
 
         _ensure_sdk()
-        client = self._build_gemini_client(api_key, relay_url, proxy_url)
-        resp, _ = self._generate_gemini(
-            client,
-            model,
-            prompt,
-            {
-                "system_instruction": SYSTEM_PROMPT,
-                "response_mime_type": "application/json",
-                "response_json_schema": schema_cls.model_json_schema(),
-            },
+        resp, _ = self._run_gemini_with_fallback(
+            cfg,
+            lambda client: self._generate_gemini(
+                client,
+                model,
+                prompt,
+                {
+                    "system_instruction": SYSTEM_PROMPT,
+                    "response_mime_type": "application/json",
+                    "response_json_schema": schema_cls.model_json_schema(),
+                },
+            ),
         )
         parsed = json.loads(resp.text)
         parsed["source"] = "cloud"
@@ -517,9 +548,11 @@ class AiEngine:
                 txt = self._call_openai_compat(eff_url, cfg.get("geminiApiKey", ""), chosen, "You are helpful.", "Ответь одним словом: OK", cfg.get("geminiProxyUrl", ""))
                 return {"ok": True, "mode": "cloud", "reply": txt or "OK", "model": chosen}
 
-            client = self._build_gemini_client(cfg.get("geminiApiKey", ""), cfg.get("geminiRelayUrl", ""), cfg.get("geminiProxyUrl", ""))
             chosen = (cfg.get("geminiModel") or self.DEFAULT_MODEL).strip()
-            resp, used_model = self._generate_gemini(client, chosen, "Ответь одним словом: OK", {"max_output_tokens": 64})
+            resp, used_model = self._run_gemini_with_fallback(
+                cfg,
+                lambda client: self._generate_gemini(client, chosen, "Ответь одним словом: OK", {"max_output_tokens": 64}),
+            )
             return {"ok": True, "mode": "cloud", "reply": (resp.text or "").strip() or "OK", "model": used_model}
         except Exception as e:
             return {"ok": False, "error": self._friendly_error(e)}

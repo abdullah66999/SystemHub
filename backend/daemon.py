@@ -122,7 +122,9 @@ class SystemHubDaemon:
                     cfg.update(saved)
             except Exception:
                 pass
-        if not (cfg.get("geminiRelayUrl") or "").strip() and not (cfg.get("geminiApiKey") or "").strip():
+        # Подставляем встроенный Vercel-релей даже при сохранённом старом API-ключе,
+        # чтобы в регионах с блокировкой Gemini облачный ИИ работал без VPN из коробки.
+        if not (cfg.get("geminiRelayUrl") or "").strip() and not (cfg.get("geminiProxyUrl") or "").strip():
             cfg["geminiRelayUrl"] = DEFAULT_RELAY_URL
         return cfg
 
