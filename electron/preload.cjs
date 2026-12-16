@@ -17,6 +17,9 @@ contextBridge.exposeInMainWorld('systemHub', {
   gameBoost: () => ipcRenderer.send('daemon:command', { action: 'game_boost' }),
   saveBaseline: () => ipcRenderer.send('daemon:command', { action: 'save_baseline' }),
   applyBorderless: () => ipcRenderer.send('daemon:command', { action: 'apply_borderless' }),
+  cs2TunerStatus: () => ipcRenderer.send('daemon:command', { action: 'cs2_tuner_status' }),
+  cs2ApplyPreset: () => ipcRenderer.send('daemon:command', { action: 'cs2_apply_preset' }),
+  cs2RestoreBackup: () => ipcRenderer.send('daemon:command', { action: 'cs2_restore_backup' }),
   killProcess: (name) => ipcRenderer.send('daemon:command', { action: 'kill_process', name }),
 
   refreshStartup: () => ipcRenderer.send('daemon:command', { action: 'refresh_startup' }),

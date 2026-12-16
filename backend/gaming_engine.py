@@ -10,12 +10,75 @@
 
 from network_engine import ping_all_servers
 import ctypes
+from ctypes import wintypes
+import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
+import winreg
 import psutil
+
+# Константы Win32 для Pavise-режима усыпления фона (EcoQoS + Memory Priority + CPU Sets)
+PROCESS_SET_INFORMATION = 0x0200
+PROCESS_SET_LIMITED_INFORMATION = 0x2000
+ProcessMemoryPriority = 0
+ProcessPowerThrottling = 4
+PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
+PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+
+
+class _PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+    _fields_ = [
+        ("Version", wintypes.ULONG),
+        ("ControlMask", wintypes.ULONG),
+        ("StateMask", wintypes.ULONG),
+    ]
+
+
+class _MEMORY_PRIORITY_INFORMATION(ctypes.Structure):
+    _fields_ = [("MemoryPriority", wintypes.ULONG)]
+
+
+class _SYSTEM_CPU_SET_INFORMATION_CPUSET(ctypes.Structure):
+    _fields_ = [
+        ("Id", wintypes.ULONG),
+        ("Group", wintypes.WORD),
+        ("LogicalProcessorIndex", ctypes.c_ubyte),
+        ("CoreIndex", ctypes.c_ubyte),
+        ("LastLevelCacheIndex", ctypes.c_ubyte),
+        ("NumaNodeIndex", ctypes.c_ubyte),
+        ("EfficiencyClass", ctypes.c_ubyte),
+        ("AllFlags", ctypes.c_ubyte),
+        ("Reserved", wintypes.ULONG),
+        ("AllocationTag", ctypes.c_uint64),
+    ]
+
+
+class _SYSTEM_CPU_SET_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("Size", wintypes.ULONG),
+        ("Type", wintypes.ULONG),
+        ("CpuSet", _SYSTEM_CPU_SET_INFORMATION_CPUSET),
+    ]
+
+
+CS2_PRO_VIDEO_PRESET = {
+    "setting.mat_vsync": "0",
+    "setting.r_low_latency": "1",
+    "setting.shaderquality": "0",
+    "setting.particle_detail": "0",
+    "setting.r_ao_quality": "0",
+    "setting.r_high_dynamic_range": "0",
+    "setting.r_player_visibility_mode": "1",
+    "setting.msaa_samples": "2",
+    "setting.r_csgo_cmaa_enable": "0",
+    "setting.csm_max_shadow_dist_override": "240",
+}
+
+CS2_RECOMMENDED_LAUNCH_OPTS = "+fps_max 0 +engine_low_latency_sleep_after_client_tick true"
 
 WATCHED_GAMES = {
     "cs2.exe": "CS2",
@@ -72,11 +135,124 @@ class GamingEngine:
         self._baseline_path = os.path.join(data_dir, "benchmark-baseline.json")
         self._baseline_loaded = False
         self._baseline_cache = None
-        self._affinity_backup = {}  # pid -> (orig_affinity_list, orig_ionice)
+        self._affinity_backup = {}  # pid -> (orig_affinity_list, orig_ionice, used_cpu_sets)
+        self._paused_services = []  # службы Windows Update, приостановленные на время катки
+        self._cpu_topo = self._detect_cpu_topology()
         self._thermal_peak_cpu = None
         self._thermal_peak_gpu = None
         self._thermal_warn_count = 0
         self._last_thermal_warn_ts = 0.0
+
+    @staticmethod
+    def _detect_cpu_topology() -> dict:
+        """Определяет P-ядра / E-ядра через GetSystemCpuSetInformation для мягкого CPU Sets планирования."""
+        k32 = getattr(ctypes, "windll", None) and ctypes.windll.kernel32
+        info = {"hybrid": False, "pCoreSetIds": [], "eCoreSetIds": [], "nonZeroSetIds": [], "totalLogical": os.cpu_count() or 1}
+        if not k32 or not hasattr(k32, "GetSystemCpuSetInformation"):
+            return info
+        try:
+            needed = wintypes.ULONG(0)
+            k32.GetSystemCpuSetInformation(None, 0, ctypes.byref(needed), 0, 0)
+            if needed.value <= 0:
+                return info
+            buf = (ctypes.c_ubyte * needed.value)()
+            ok = k32.GetSystemCpuSetInformation(buf, needed.value, ctypes.byref(needed), 0, 0)
+            if not ok:
+                return info
+            offset = 0
+            entries = []
+            while offset + 8 <= needed.value:
+                sz = ctypes.c_ulong.from_buffer(buf, offset).value
+                if sz < ctypes.sizeof(_SYSTEM_CPU_SET_INFORMATION) or offset + sz > needed.value:
+                    break
+                rec = _SYSTEM_CPU_SET_INFORMATION.from_buffer(buf, offset)
+                if rec.Type == 0:
+                    entries.append((rec.CpuSet.Id, rec.CpuSet.LogicalProcessorIndex, rec.CpuSet.EfficiencyClass))
+                offset += sz
+            if not entries:
+                return info
+            eff_classes = sorted({e[2] for e in entries})
+            if len(eff_classes) >= 2:
+                max_eff = eff_classes[-1]
+                info["hybrid"] = True
+                info["pCoreSetIds"] = [e[0] for e in entries if e[2] == max_eff]
+                info["eCoreSetIds"] = [e[0] for e in entries if e[2] < max_eff]
+            if len(entries) >= 6:
+                info["nonZeroSetIds"] = [e[0] for e in entries if e[1] >= 2]
+            info["totalLogical"] = len(entries)
+        except Exception:
+            pass
+        return info
+
+    @staticmethod
+    def _set_process_eco_qos(pid: int, enable: bool) -> bool:
+        """Переводит фоновый процесс в EcoQoS (Efficiency Mode) и снижает Memory Priority до 1 (как в Pavise-Game)."""
+        k32 = getattr(ctypes, "windll", None) and ctypes.windll.kernel32
+        if not k32 or not hasattr(k32, "SetProcessInformation"):
+            return False
+        h = k32.OpenProcess(PROCESS_SET_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        ok_any = False
+        try:
+            pt = _PROCESS_POWER_THROTTLING_STATE(
+                PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED if enable else 0,
+            )
+            if k32.SetProcessInformation(h, ProcessPowerThrottling, ctypes.byref(pt), ctypes.sizeof(pt)):
+                ok_any = True
+            mp = _MEMORY_PRIORITY_INFORMATION(1 if enable else 5)
+            if k32.SetProcessInformation(h, ProcessMemoryPriority, ctypes.byref(mp), ctypes.sizeof(mp)):
+                ok_any = True
+        except Exception:
+            pass
+        finally:
+            k32.CloseHandle(h)
+        return ok_any
+
+    @staticmethod
+    def _set_process_cpu_sets(pid: int, set_ids: list) -> bool:
+        """Мягкое закрепление процесса за набором ядер (CPU Sets) — безопасно для VAC/FACEIT."""
+        k32 = getattr(ctypes, "windll", None) and ctypes.windll.kernel32
+        if not k32 or not hasattr(k32, "SetProcessDefaultCpuSets"):
+            return False
+        h = k32.OpenProcess(PROCESS_SET_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        try:
+            if not set_ids:
+                return bool(k32.SetProcessDefaultCpuSets(h, None, 0))
+            arr = (wintypes.ULONG * len(set_ids))(*set_ids)
+            return bool(k32.SetProcessDefaultCpuSets(h, arr, len(set_ids)))
+        except Exception:
+            return False
+        finally:
+            k32.CloseHandle(h)
+
+    def _pause_update_services(self):
+        """Приостанавливает Windows Update / Delivery Optimization ровно на время игровой сессии."""
+        if self._paused_services:
+            return
+        for svc, stop_cmd in (("wuauserv", "pause"), ("DoSvc", "stop")):
+            try:
+                q = subprocess.run(["sc", "query", svc], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=3)
+                txt = (q.stdout or b"").decode("utf-8", errors="ignore")
+                if "RUNNING" in txt.upper():
+                    r = subprocess.run(["sc", stop_cmd, svc], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+                    if r.returncode == 0:
+                        self._paused_services.append((svc, "continue" if stop_cmd == "pause" else "start"))
+            except Exception:
+                continue
+
+    def restore_paused_services(self):
+        """Возвращает приостановленные службы обновлений после выхода из игры."""
+        for svc, resume_cmd in list(self._paused_services):
+            try:
+                subprocess.run(["sc", resume_cmd, svc], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+            except Exception:
+                pass
+        self._paused_services.clear()
 
     def get_timer_status(self) -> dict:
         if not self._ntdll:
@@ -111,6 +287,8 @@ class GamingEngine:
     def restore_background_priorities(self):
         for pid, orig_nice in list(self._lowered_pids.items()):
             try:
+                self._set_process_eco_qos(pid, False)
+                self._set_process_cpu_sets(pid, [])
                 p = psutil.Process(pid)
                 p.nice(orig_nice)
                 try:
@@ -120,12 +298,16 @@ class GamingEngine:
             except Exception:
                 pass
         self._lowered_pids.clear()
+        self.restore_paused_services()
 
     def restore_game_optimizations(self):
-        for pid, (orig_aff, orig_io) in list(self._affinity_backup.items()):
+        for pid, backup in list(self._affinity_backup.items()):
+            orig_aff, orig_io, used_cpu_sets = backup if len(backup) == 3 else (backup[0], backup[1], False)
             try:
+                if used_cpu_sets:
+                    self._set_process_cpu_sets(pid, [])
                 p = psutil.Process(pid)
-                if orig_aff:
+                if orig_aff and not used_cpu_sets:
                     p.cpu_affinity(orig_aff)
                 if orig_io is not None:
                     p.ionice(orig_io)
@@ -134,7 +316,7 @@ class GamingEngine:
         self._affinity_backup.clear()
 
     def _apply_game_anti_stutter(self, pid: int) -> bool:
-        """Отвязывает игру от Core 0 (прерывания ОС) и повышает I/O приоритет — работает на любых CPU."""
+        """Мягко сажает игру на P-ядра (гибридные Intel) или ядра 2..N через CPU Sets + повышает I/O приоритет."""
         applied = False
         try:
             p = psutil.Process(pid)
@@ -147,13 +329,20 @@ class GamingEngine:
                     orig_io = p.ionice()
                 except Exception:
                     orig_io = None
-                self._affinity_backup[pid] = (orig_aff, orig_io)
-            orig_aff, _ = self._affinity_backup[pid]
-            if orig_aff and len(orig_aff) >= 6:
-                target_cores = [c for c in orig_aff if c >= 2]
-                if len(target_cores) >= 4:
-                    p.cpu_affinity(target_cores)
-                    applied = True
+                used_sets = False
+                target_sets = self._cpu_topo.get("pCoreSetIds") if self._cpu_topo.get("hybrid") else self._cpu_topo.get("nonZeroSetIds")
+                if target_sets and len(target_sets) >= 4:
+                    used_sets = self._set_process_cpu_sets(pid, target_sets)
+                    if used_sets:
+                        applied = True
+                if not used_sets and orig_aff and len(orig_aff) >= 6:
+                    target_cores = [c for c in orig_aff if c >= 2]
+                    if len(target_cores) >= 4:
+                        p.cpu_affinity(target_cores)
+                        applied = True
+                self._affinity_backup[pid] = (orig_aff, orig_io, used_sets)
+            else:
+                applied = True
             try:
                 p.ionice(psutil.IOPRIO_HIGH)
                 applied = True
@@ -247,6 +436,7 @@ class GamingEngine:
                 n = proc.info.get("name") or ""
                 if n.lower() in BG_THROTTLE_NAMES:
                     candidates.append((proc.info["pid"], n))
+        e_cores = self._cpu_topo.get("eCoreSetIds") if self._cpu_topo.get("hybrid") else []
         for pid, _ in candidates:
             if pid in self._lowered_pids:
                 continue
@@ -257,11 +447,19 @@ class GamingEngine:
                     self._lowered_pids[pid] = orig
                     p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
                     try:
-                        p.ionice(psutil.IOPRIO_LOW)
+                        p.ionice(psutil.IOPRIO_VERYLOW)
                     except Exception:
-                        pass
+                        try:
+                            p.ionice(psutil.IOPRIO_LOW)
+                        except Exception:
+                            pass
+                    # Pavise-техника: Efficiency Mode (EcoQoS) + Memory Priority 1 + перенос на E-ядра
+                    self._set_process_eco_qos(pid, True)
+                    if e_cores:
+                        self._set_process_cpu_sets(pid, e_cores)
             except Exception:
                 continue
+        self._pause_update_services()
 
     def check_and_apply_auto_boost(
         self,
@@ -379,7 +577,9 @@ class GamingEngine:
             "prevGame": prev,
             "priorityApplied": priority_applied,
             "affinityApplied": affinity_applied or bool(self._affinity_backup),
+            "hybridCpu": bool(self._cpu_topo.get("hybrid")),
             "bgThrottledCount": len(self._lowered_pids),
+            "pausedUpdatesCount": len(self._paused_services),
             "freedMb": freed_mb,
             "standbyAutoFreedMb": standby_auto_freed,
             "thermalPeakCpu": self._thermal_peak_cpu,
@@ -514,4 +714,209 @@ class GamingEngine:
             "ok": True,
             "dnsFlushed": dns_ok,
             "freedMb": round(freed_bytes / (1024 * 1024), 1),
+        }
+
+    # === CS2 PRO TUNER (автопоиск Steam + cs2_video.txt + бэкап/откат) ===
+
+    @staticmethod
+    def _find_steam_path() -> str:
+        for path, val_name in (
+            (r"Software\Valve\Steam", "SteamPath"),
+            (r"Software\Valve\Steam", "InstallPath"),
+        ):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_READ) as k:
+                    v, _ = winreg.QueryValueEx(k, val_name)
+                    if v and os.path.isdir(str(v)):
+                        return os.path.normpath(str(v))
+            except Exception:
+                pass
+        for fallback in (r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam", r"D:\Steam"):
+            if os.path.isdir(fallback):
+                return fallback
+        return ""
+
+    @classmethod
+    def _find_cs2_video_cfg(cls) -> str:
+        steam = cls._find_steam_path()
+        if not steam:
+            return ""
+        pattern = os.path.join(steam, "userdata", "*", "730", "local", "cfg", "cs2_video.txt")
+        files = [p for p in glob.glob(pattern) if os.path.isfile(p)]
+        if not files:
+            return ""
+        files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        return files[0]
+
+    @staticmethod
+    def _parse_kv_settings(text: str) -> dict:
+        out = {}
+        for m in re.finditer(r'"(setting\.[^"]+)"\s+"([^"]*)"', text):
+            out[m.group(1)] = m.group(2)
+        return out
+
+    @classmethod
+    def get_cs2_tuner_status(cls) -> dict:
+        """Проверяет конфиг CS2 (cs2_video.txt), наличие бэкапа и процент соответствия Pro FPS пресету."""
+        cfg_path = cls._find_cs2_video_cfg()
+        if not cfg_path:
+            return {
+                "found": False,
+                "path": "",
+                "hasBackup": False,
+                "optimizedCount": 0,
+                "totalCount": len(CS2_PRO_VIDEO_PRESET),
+                "isOptimized": False,
+                "launchOptions": CS2_RECOMMENDED_LAUNCH_OPTS,
+                "current": {},
+            }
+        try:
+            text = open(cfg_path, "r", encoding="utf-8", errors="ignore").read()
+        except Exception:
+            text = ""
+        cur = cls._parse_kv_settings(text)
+        matched = 0
+        for k, want in CS2_PRO_VIDEO_PRESET.items():
+            val = str(cur.get(k, "")).strip()
+            if val == want or (k == "setting.r_low_latency" and val in ("1", "2")):
+                matched += 1
+        bak = cfg_path + ".systemhub.bak"
+        return {
+            "found": True,
+            "path": cfg_path,
+            "hasBackup": os.path.isfile(bak),
+            "optimizedCount": matched,
+            "totalCount": len(CS2_PRO_VIDEO_PRESET),
+            "isOptimized": matched >= len(CS2_PRO_VIDEO_PRESET) - 1,
+            "launchOptions": CS2_RECOMMENDED_LAUNCH_OPTS,
+            "current": {
+                "vsync": cur.get("setting.mat_vsync", "?"),
+                "reflex": cur.get("setting.r_low_latency", "?"),
+                "ao": cur.get("setting.r_ao_quality", "?"),
+                "shaders": cur.get("setting.shaderquality", "?"),
+                "particles": cur.get("setting.particle_detail", "?"),
+                "msaa": cur.get("setting.msaa_samples", "?"),
+            },
+        }
+
+    @classmethod
+    def apply_cs2_pro_preset(cls) -> dict:
+        """Применяет проверенный Pro FPS пресет в cs2_video.txt с автоматическим бэкапом."""
+        cfg_path = cls._find_cs2_video_cfg()
+        if not cfg_path:
+            return {"ok": False, "error": "Файл cs2_video.txt не найден (запустите CS2 хотя бы один раз через Steam)"}
+        try:
+            text = open(cfg_path, "r", encoding="utf-8", errors="ignore").read()
+            bak = cfg_path + ".systemhub.bak"
+            if not os.path.isfile(bak):
+                shutil.copy2(cfg_path, bak)
+
+            updated = text
+            cur = cls._parse_kv_settings(text)
+            for k, v in CS2_PRO_VIDEO_PRESET.items():
+                if k == "setting.r_low_latency" and str(cur.get(k, "")).strip() == "2":
+                    continue
+                pat = re.compile(rf'("{re.escape(k)}"\s+")[^"]*(")')
+                if pat.search(updated):
+                    updated = pat.sub(rf'\g<1>{v}\g<2>', updated, count=1)
+                else:
+                    # Вставляем перед последней закрывающей скобкой блока video.cfg
+                    pos = updated.rfind("}")
+                    if pos != -1:
+                        updated = updated[:pos] + f'\t"{k}"\t\t"{v}"\n' + updated[pos:]
+
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.write(updated)
+            return {"ok": True, "status": cls.get_cs2_tuner_status()}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    @classmethod
+    def restore_cs2_backup(cls) -> dict:
+        """Откатывает cs2_video.txt из резервной копии SystemHub."""
+        cfg_path = cls._find_cs2_video_cfg()
+        if not cfg_path:
+            return {"ok": False, "error": "Файл cs2_video.txt не найден"}
+        bak = cfg_path + ".systemhub.bak"
+        if not os.path.isfile(bak):
+            return {"ok": False, "error": "Резервная копия конфига CS2 не найдена"}
+        try:
+            shutil.copy2(bak, cfg_path)
+            return {"ok": True, "status": cls.get_cs2_tuner_status()}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    @staticmethod
+    def audit_fps_bottlenecks(tweaks_list: list, thieves_list: list = None) -> dict:
+        """Радар тормозов FPS для CS2: проверяет главные системные ограничители и считает готовность ПК."""
+        tmap = {t.get("id"): bool(t.get("enabled")) for t in (tweaks_list or [])}
+        checks = [
+            {
+                "id": "disable_vbs_hvci",
+                "title": "Изоляция ядра (VBS / HVCI)",
+                "ok": tmap.get("disable_vbs_hvci", False),
+                "okText": "Отключена (макс. CPU FPS)",
+                "badText": "Активна — отбирает 5–15% FPS в CS2",
+                "impact": "high",
+                "fixTweakId": "disable_vbs_hvci",
+                "weight": 25,
+            },
+            {
+                "id": "global_timer_win11",
+                "title": "Глобальный таймер 0.5 мс (Win 11)",
+                "ok": tmap.get("global_timer_win11", False),
+                "okText": "Активен глобально для CS2",
+                "badText": "Только локально — CS2 не видит 0.5 мс",
+                "impact": "high",
+                "fixTweakId": "global_timer_win11",
+                "weight": 20,
+            },
+            {
+                "id": "disable_mpo",
+                "title": "Windows MPO (MPO-GPU-FIX)",
+                "ok": tmap.get("disable_mpo", False),
+                "okText": "Отключён (плавный 1% Low и Alt+Tab)",
+                "badText": "Включён — риск статтеров DWM/GPU",
+                "impact": "high",
+                "fixTweakId": "disable_mpo",
+                "weight": 15,
+            },
+            {
+                "id": "disable_core_parking",
+                "title": "Парковка ядер CPU",
+                "ok": tmap.get("disable_core_parking", False),
+                "okText": "Выключена (все ядра активны)",
+                "badText": "Ядра могут усыпляться в матче",
+                "impact": "medium",
+                "fixTweakId": "disable_core_parking",
+                "weight": 15,
+            },
+            {
+                "id": "gpu_cs2_perf",
+                "title": "GPU Max Performance + TDR",
+                "ok": tmap.get("gpu_cs2_perf", False),
+                "okText": "Применён профиль макс. частот",
+                "badText": "Стандартный энергосберегающий профиль",
+                "impact": "medium",
+                "fixTweakId": "gpu_cs2_perf",
+                "weight": 15,
+            },
+            {
+                "id": "msi_mode_gpu_nic",
+                "title": "MSI Mode для GPU и сети",
+                "ok": tmap.get("msi_mode_gpu_nic", False),
+                "okText": "Включён (низкая задержка прерываний)",
+                "badText": "Не настроен на всех контроллерах",
+                "impact": "medium",
+                "fixTweakId": "msi_mode_gpu_nic",
+                "weight": 10,
+            },
+        ]
+        score = sum(c["weight"] for c in checks if c["ok"])
+        if thieves_list:
+            score = max(0, score - min(15, len(thieves_list) * 5))
+        return {
+            "score": score,
+            "thievesCount": len(thieves_list or []),
+            "items": checks,
         }

@@ -481,6 +481,28 @@ class SystemHubDaemon:
                 self._send({"type": "action_result", "action": action, **res})
             self._run_bg(action, _bg)
 
+        elif action == "cs2_tuner_status":
+            def _bg():
+                st = self.gaming.get_cs2_tuner_status()
+                self._send({"type": "action_result", "action": action, "ok": True, "status": st})
+            self._run_bg(action, _bg)
+
+        elif action == "cs2_apply_preset":
+            def _bg():
+                res = self.gaming.apply_cs2_pro_preset()
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": "Pro FPS пресет применён к cs2_video.txt (бэкап сохранён)"})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
+
+        elif action == "cs2_restore_backup":
+            def _bg():
+                res = self.gaming.restore_cs2_backup()
+                if res.get("ok"):
+                    self._send({"type": "toast", "body": "Конфиг CS2 (cs2_video.txt) откачен из резервной копии"})
+                self._send({"type": "action_result", "action": action, **res})
+            self._run_bg(action, _bg)
+
         elif action == "save_baseline":
             m = self._last_metrics or self.monitor.get_metrics()
             g = self._last_gaming or self.gaming.get_timer_status()

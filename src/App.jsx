@@ -113,6 +113,8 @@ export default function App() {
   const [aiMessages, setAiMessages] = useState([]);
   const [aiExplain, setAiExplain] = useState(null);
   const [isMaximized, setIsMaximized] = useState(false);
+  const [cs2Status, setCs2Status] = useState(null);
+  const [cs2Busy, setCs2Busy] = useState(false);
 
   const [config, setConfig] = useState({
     pollIntervalSec: 2,
@@ -273,6 +275,10 @@ export default function App() {
       if (res?.action === 'av_scan_url') setAvUrlLoading(false);
       if (res?.action === 'av_firewall_list' || res?.action === 'av_firewall_block' || res?.action === 'av_firewall_unblock') setAvFirewallLoading(false);
       if (res?.action === 'av_system_audit' || res?.action === 'av_fix_proxy' || res?.action === 'av_clean_hosts') setAvAuditLoading(false);
+      if (res?.action === 'cs2_tuner_status' || res?.action === 'cs2_apply_preset' || res?.action === 'cs2_restore_backup') {
+        setCs2Busy(false);
+        if (res?.status) setCs2Status(res.status);
+      }
       if (res?.ok === false && res?.error) showToast(res.error);
     });
     const u7 = api.onAppSettings((s) => s && setAppSettings((p) => ({ ...p, ...s })));
@@ -714,6 +720,21 @@ export default function App() {
                 window.systemHub?.cleanGameCaches?.();
               }}
               onApplyBorderless={() => window.systemHub?.applyBorderless?.()}
+              cs2Status={cs2Status}
+              cs2Busy={cs2Busy}
+              onRefreshCs2Status={() => window.systemHub?.cs2TunerStatus?.()}
+              onApplyCs2Preset={() => {
+                setCs2Busy(true);
+                window.systemHub?.cs2ApplyPreset?.();
+              }}
+              onRestoreCs2Backup={() => {
+                setCs2Busy(true);
+                window.systemHub?.cs2RestoreBackup?.();
+              }}
+              onCopyText={(txt, msg) => {
+                navigator.clipboard?.writeText?.(txt);
+                showToast(msg || 'Скопировано в буфер обмена');
+              }}
               onKillProcess={(name) => window.systemHub?.killProcess(name)}
               onOpenAiDiag={() => handleDiagnoseAi('fps')}
               onRelaunchAdmin={() => window.systemHub?.relaunchAdmin()}

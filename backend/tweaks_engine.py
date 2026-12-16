@@ -34,6 +34,7 @@ GUID_SUB_USB = "2a737441-1930-4402-8d77-b2bebba308a3"
 GUID_USB_SUSPEND = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226"
 GUID_SUB_PROC = "54533251-82be-4824-96c1-47b60b740d00"
 GUID_PROC_MIN = "893dee8e-2bef-41e0-89c6-b55d0929964c"
+GUID_CORE_PARKING_MIN = "0cc5b647-c1df-4637-891a-dec35c318583"
 
 
 class _GUID(ctypes.Structure):
@@ -207,6 +208,74 @@ TWEAKS_CATALOG = [
         "tip": "Запрещает Windows переводить потоки активных программ в энергосберегающий режим (актуально для стабильного 1% Low FPS).",
         "steps": [
             {"type": "reg", "hive": "HKLM", "path": r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "name": "PowerThrottlingOff", "valType": "dword", "on": 1, "off": 0},
+        ],
+    },
+    {
+        "id": "global_timer_win11",
+        "category": "gaming",
+        "title": "Глобальный таймер 0.5 мс для CS2 (Win 11 фикс)",
+        "risk": "safe",
+        "requiresAdmin": True,
+        "tip": "Включает GlobalTimerResolutionRequests=1 в ядре Windows 11, чтобы таймер 0.5 мс реально действовал на cs2.exe и снижал фреймтайм-джиттер (нужна перезагрузка).",
+        "steps": [
+            {"type": "reg", "hive": "HKLM", "path": r"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "name": "GlobalTimerResolutionRequests", "valType": "dword", "on": 1, "off": None},
+        ],
+    },
+    {
+        "id": "disable_mpo",
+        "category": "gaming",
+        "title": "Отключить Windows MPO (фикс фризов GPU и Alt+Tab)",
+        "risk": "safe",
+        "requiresAdmin": True,
+        "tip": "Из проекта MPO-GPU-FIX (OverlayTestMode=5): убирает статтеры композитора DWM, лаги после Alt+Tab и рывки 1% Low на NVIDIA GTX 16/RTX 20-50 и AMD RX 5000-9000. Нужна перезагрузка.",
+        "steps": [
+            {"type": "reg", "hive": "HKLM", "path": r"SOFTWARE\Microsoft\Windows\Dwm", "name": "OverlayTestMode", "valType": "dword", "on": 5, "off": None},
+        ],
+    },
+    {
+        "id": "disable_core_parking",
+        "category": "gaming",
+        "title": "Отключить парковку ядер CPU (Core Parking = 100%)",
+        "risk": "safe",
+        "requiresAdmin": True,
+        "tip": "Не даёт Windows усыплять ядра процессора во время катки при питании от сети — убирает микролаги при резких перестрелках и смоках.",
+        "steps": [
+            {"type": "power_param", "sub": GUID_SUB_PROC, "setting": GUID_CORE_PARKING_MIN, "on": 100, "off": 5, "dc": False},
+        ],
+    },
+    {
+        "id": "gpu_cs2_perf",
+        "category": "gaming",
+        "title": "Профиль GPU: Макс. производительность + TDR фикс",
+        "risk": "safe",
+        "requiresAdmin": True,
+        "tip": "Для NVIDIA включает режим PowerMizer Max Performance от сети, для AMD (до RX 7000) отключает энергосбережение ULPS, а также задаёт TdrDelay=8 от вылетов драйвера при компиляции шейдеров.",
+        "steps": [
+            {"type": "reg", "hive": "HKLM", "path": r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "name": "TdrDelay", "valType": "dword", "on": 8, "off": None},
+            {"type": "gpu_perf"},
+        ],
+    },
+    {
+        "id": "msi_mode_gpu_nic",
+        "category": "gaming",
+        "title": "MSI Mode для видеокарты и сетевой карты",
+        "risk": "moderate",
+        "requiresAdmin": True,
+        "tip": "Включает Message Signaled Interrupts (MSISupported=1) на PCI-контроллерах GPU и сети — снижает задержку прерываний DPC и улучшает 1% Low. Нужна перезагрузка.",
+        "steps": [
+            {"type": "msi_mode"},
+        ],
+    },
+    {
+        "id": "disable_vbs_hvci",
+        "category": "gaming",
+        "title": "Отключить Изоляцию ядра (VBS / HVCI) для +5–15% FPS",
+        "risk": "moderate",
+        "requiresAdmin": True,
+        "tip": "Выключает виртуализационную изоляцию ядра Windows 11, которая отбирает 5–15% CPU FPS в CS2. Требуется перезагрузка (снижает защиту ядра, откатывается в 1 клик).",
+        "steps": [
+            {"type": "reg", "hive": "HKLM", "path": r"SYSTEM\CurrentControlSet\Control\DeviceGuard", "name": "EnableVirtualizationBasedSecurity", "valType": "dword", "on": 0, "off": 1},
+            {"type": "reg", "hive": "HKLM", "path": r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "name": "Enabled", "valType": "dword", "on": 0, "off": 1},
         ],
     },
     # === АНТИ-ИИ («НЕЙРОСЛОП» WINDOWS AI) ===
@@ -717,6 +786,7 @@ class TweaksEngine:
         self._power_param_cache = {
             f"{GUID_SUB_USB}:{GUID_USB_SUSPEND}": self._read_power_param(GUID_SUB_USB, GUID_USB_SUSPEND),
             f"{GUID_SUB_PROC}:{GUID_PROC_MIN}": self._read_power_param(GUID_SUB_PROC, GUID_PROC_MIN),
+            f"{GUID_SUB_PROC}:{GUID_CORE_PARKING_MIN}": self._read_power_param(GUID_SUB_PROC, GUID_CORE_PARKING_MIN),
         }
         self._power_param_ts = now
 
@@ -875,6 +945,33 @@ class TweaksEngine:
         if t == "netsh_tcp":
             self._refresh_net_flags_cache()
             return self._net_flags_cache.get("tcpTuned", False)
+        if t == "gpu_perf":
+            adapters = self._find_gpu_class_subkeys()
+            if not adapters:
+                return True
+            matched_any = False
+            for ad in adapters:
+                if ad["vendor"] == "nvidia":
+                    matched_any = True
+                    ex1, v1, _ = self._read_reg("HKLM", ad["subkey"], "PowerMizerEnable")
+                    ex2, v2, _ = self._read_reg("HKLM", ad["subkey"], "PowerMizerLevelAC")
+                    if not (ex1 and int(v1) == 1 and ex2 and int(v2) == 1):
+                        return False
+                elif ad["vendor"] == "amd" and not ad.get("isRx9000"):
+                    matched_any = True
+                    ex, v, _ = self._read_reg("HKLM", ad["subkey"], "EnableUlps")
+                    if not (ex and int(v) == 0):
+                        return False
+            return matched_any or True
+        if t == "msi_mode":
+            targets = self._find_pci_msi_subkeys()
+            if not targets:
+                return False
+            for path in targets:
+                ex, val, _ = self._read_reg("HKLM", path, "MSISupported")
+                if not (ex and int(val) == 1):
+                    return False
+            return True
         return False
 
     def _is_tweak_active(self, tweak: dict) -> bool:
@@ -926,7 +1023,99 @@ class TweaksEngine:
         if t == "netsh_tcp":
             self._refresh_net_flags_cache(force=True)
             return {"type": "netsh_tcp", "wasTuned": self._net_flags_cache.get("tcpTuned", False)}
+        if t == "gpu_perf":
+            saved = []
+            for ad in self._find_gpu_class_subkeys():
+                if ad["vendor"] == "nvidia":
+                    for kname in ("PowerMizerEnable", "PowerMizerLevel", "PowerMizerLevelAC"):
+                        ex, val, _ = self._read_reg("HKLM", ad["subkey"], kname)
+                        saved.append({"subkey": ad["subkey"], "name": kname, "existed": ex, "value": val})
+                elif ad["vendor"] == "amd" and not ad.get("isRx9000"):
+                    ex, val, _ = self._read_reg("HKLM", ad["subkey"], "EnableUlps")
+                    saved.append({"subkey": ad["subkey"], "name": "EnableUlps", "existed": ex, "value": val})
+            return {"type": "gpu_perf", "entries": saved}
+        if t == "msi_mode":
+            saved = []
+            for path in self._find_pci_msi_subkeys():
+                ex, val, _ = self._read_reg("HKLM", path, "MSISupported")
+                saved.append({"path": path, "existed": ex, "value": val})
+            return {"type": "msi_mode", "entries": saved}
         return {"type": t}
+
+    def _find_gpu_class_subkeys(self) -> list:
+        """Находит подключи видеоадаптеров NVIDIA / AMD в Control\\Class\\{4d36e968-...}."""
+        out = []
+        base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base, 0, winreg.KEY_READ) as root:
+                i = 0
+                while True:
+                    try:
+                        name = winreg.EnumKey(root, i)
+                        i += 1
+                    except OSError:
+                        break
+                    if not name.isdigit():
+                        continue
+                    sub = rf"{base}\{name}"
+                    _, prov, _ = self._read_reg("HKLM", sub, "ProviderName")
+                    _, desc, _ = self._read_reg("HKLM", sub, "DriverDesc")
+                    combo = f"{prov or ''} {desc or ''}".lower()
+                    if "nvidia" in combo:
+                        out.append({"subkey": sub, "vendor": "nvidia", "desc": str(desc or "")})
+                    elif "amd" in combo or "advanced micro devices" in combo or "radeon" in combo:
+                        is_rx9000 = bool(re.search(r"rx\s*9\d{3}", combo))
+                        out.append({"subkey": sub, "vendor": "amd", "desc": str(desc or ""), "isRx9000": is_rx9000})
+        except Exception:
+            pass
+        return out
+
+    def _find_pci_msi_subkeys(self) -> list:
+        """Находит PCI-контроллеры GPU и сети, поддерживающие Message Signaled Interrupts (MSI)."""
+        cached = getattr(self, "_pci_msi_cache", None)
+        if cached is not None:
+            return cached
+        wanted_classes = {
+            "{4d36e968-e325-11ce-bfc1-08002be10318}",  # Display (GPU)
+            "{4d36e972-e325-11ce-bfc1-08002be10318}",  # Net (LAN / Wi-Fi)
+        }
+        out = []
+        pci_root = r"SYSTEM\CurrentControlSet\Enum\PCI"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, pci_root, 0, winreg.KEY_READ) as root:
+                i = 0
+                while True:
+                    try:
+                        dev_key = winreg.EnumKey(root, i)
+                        i += 1
+                    except OSError:
+                        break
+                    dev_path = rf"{pci_root}\{dev_key}"
+                    try:
+                        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, dev_path, 0, winreg.KEY_READ) as dk:
+                            j = 0
+                            while True:
+                                try:
+                                    inst = winreg.EnumKey(dk, j)
+                                    j += 1
+                                except OSError:
+                                    break
+                                inst_path = rf"{dev_path}\{inst}"
+                                _, cls_guid, _ = self._read_reg("HKLM", inst_path, "ClassGUID")
+                                if str(cls_guid or "").lower() not in wanted_classes:
+                                    continue
+                                msi_path = rf"{inst_path}\Device Parameters\Interrupt Management\MessageSignaledInterruptProperties"
+                                try:
+                                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, msi_path, 0, winreg.KEY_READ):
+                                        out.append(msi_path)
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+        self._pci_msi_cache = out
+        return out
 
     def _write_qos_policies_reg(self, apps: list, enable: bool):
         """Записывает или удаляет официальные политики QoS DSCP 46 напрямую в реестре (работает на Home и Pro)."""
@@ -1103,6 +1292,25 @@ class TweaksEngine:
                         raise PermissionError(err_txt or "Требуются права администратора")
                     raise RuntimeError(err_txt or "Не удалось изменить параметры TCP")
             self._refresh_net_flags_cache(force=True)
+        elif t == "gpu_perf":
+            for ad in self._find_gpu_class_subkeys():
+                if ad["vendor"] == "nvidia":
+                    if enable:
+                        self._write_reg("HKLM", ad["subkey"], "PowerMizerEnable", "dword", 1)
+                        self._write_reg("HKLM", ad["subkey"], "PowerMizerLevel", "dword", 1)
+                        self._write_reg("HKLM", ad["subkey"], "PowerMizerLevelAC", "dword", 1)
+                    else:
+                        self._write_reg("HKLM", ad["subkey"], "PowerMizerEnable", "dword", None)
+                        self._write_reg("HKLM", ad["subkey"], "PowerMizerLevel", "dword", None)
+                        self._write_reg("HKLM", ad["subkey"], "PowerMizerLevelAC", "dword", None)
+                elif ad["vendor"] == "amd" and not ad.get("isRx9000"):
+                    self._write_reg("HKLM", ad["subkey"], "EnableUlps", "dword", 0 if enable else 1)
+        elif t == "msi_mode":
+            targets = self._find_pci_msi_subkeys()
+            if not targets:
+                raise RuntimeError("PCI-устройства GPU/сети с поддержкой MSI не найдены")
+            for path in targets:
+                self._write_reg("HKLM", path, "MSISupported", "dword", 1 if enable else 0)
 
     def _revert_step(self, b: dict):
         t = b["type"]
@@ -1134,6 +1342,12 @@ class TweaksEngine:
         elif t == "netsh_tcp":
             if not b.get("wasTuned", False):
                 self._apply_step({"type": "netsh_tcp"}, False)
+        elif t == "gpu_perf":
+            for ent in b.get("entries", []):
+                self._write_reg("HKLM", ent["subkey"], ent["name"], "dword", ent["value"] if ent["existed"] else None)
+        elif t == "msi_mode":
+            for ent in b.get("entries", []):
+                self._write_reg("HKLM", ent["path"], "MSISupported", "dword", ent["value"] if ent["existed"] else None)
 
     def list_tweaks(self) -> list:
         out = []
